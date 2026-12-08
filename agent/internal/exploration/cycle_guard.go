@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -70,13 +71,28 @@ func (g *cycleGuard) observe(from, action, to, blockFrom string) int {
 }
 
 func semanticActionKey(action Action) string {
+	if action.PickerColumn > 0 {
+		return "tap|numeric-picker|" + strconv.Itoa(action.PickerColumn)
+	}
 	label := firstNonEmpty(action.Text, action.Description)
-	return strings.Join([]string{action.Type, action.ResourceID, action.Class, stableText(label)}, "|")
+	key := strings.Join([]string{action.Type, action.ResourceID, action.Class, stableText(label)}, "|")
+	if action.Type == "swipe" {
+		key += "|" + action.Direction
+	}
+	return key
 }
 
 func semanticStateKey(analysis Analysis, activity string) string {
 	actions := make([]string, 0, len(analysis.Actions))
+	sampledColumns := make(map[int]bool)
 	for _, action := range analysis.Actions {
+		if action.PickerColumn > 0 {
+			// The visible row count changes near the ends of a wheel.
+			if sampledColumns[action.PickerColumn] {
+				continue
+			}
+			sampledColumns[action.PickerColumn] = true
+		}
 		actions = append(actions, semanticActionKey(action))
 	}
 	// Cycle identity deliberately ignores coordinates, node indices and passive

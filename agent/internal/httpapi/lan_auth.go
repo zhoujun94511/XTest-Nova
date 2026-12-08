@@ -359,6 +359,10 @@ func normalizedOriginAuthority(authority, scheme string) (string, string, bool) 
 	return host, port, true
 }
 
+// isPublicConsoleResource limits unauthenticated LAN access to the login shell
+// assets only. Interactive terminal assets (/terminal.css, /terminal.js and
+// /assets/{css,js}/terminal.*) are intentionally excluded so they require an
+// authenticated LAN session.
 func isPublicConsoleResource(r *http.Request) bool {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return false

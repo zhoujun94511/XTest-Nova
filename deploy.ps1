@@ -41,7 +41,55 @@ function Resolve-Serial {
 }
 function Invoke-Adb([string[]]$Arguments){$output=& adb -s $script:deviceSerial @Arguments;if($LASTEXITCODE-ne 0){throw "adb failed: $Arguments"};return $output}
 function Test-RemoteFile([string]$Path){& adb -s $script:deviceSerial shell test -f $Path 2>$null;return $LASTEXITCODE-eq 0}
-function Get-AgentPid {$value=(& adb -s $script:deviceSerial shell pidof xtest-nova-agent 2>$null|Out-String).Trim();if($LASTEXITCODE-ne 0){return ''};return $value}
+function Get-AgentPid {
+    # pidof exits 1 when no process matches. Preserve transport and shell errors.
+    return (Invoke-Adb @('shell','pidof xtest-nova-agent; case $? in 0|1) exit 0;; *) exit 2;; esac')|Out-String).Trim()
+}
+function Get-RunningAgentArgs([string]$AgentPid) {
+    if($AgentPid -notmatch '^[1-9][0-9]*$'){throw 'Cannot identify a single previous Agent for rollback'}
+    $executable=(Invoke-Adb @('shell','readlink',"/proc/$AgentPid/exe")|Out-String).Trim()
+    if($executable -ne '/data/local/tmp/xtest-nova-agent'){throw 'Cannot identify the running deployment binary for rollback'}
+    # Preserve argument boundaries, including empty arguments and spaces, across ADB.
+    $encoded=(Invoke-Adb @('shell','base64',"/proc/$AgentPid/cmdline")) -join ''
+    $raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
+    if(!$raw.Length -or $raw[$raw.Length-1] -ne [char]0){throw 'Previous Agent startup arguments are unavailable'}
+    $words=$raw.Substring(0,$raw.Length-1).Split([char]0)
+    if(!$words[0]){throw 'Previous Agent startup arguments are unavailable'}
+    $options=@($words|Select-Object -Skip 1)
+    if($options.Count -and $options[0] -ceq 'server'){$options=@($options|Select-Object -Skip 1)}
+    if(($options.Count -and !$options[0].StartsWith('-')) -or '--stop' -cin $options -or '-d' -cin $options -or '--daemon' -cin $options){
+        throw 'Unable to capture a running server configuration for rollback'
+    }
+    return $options
+}
+function Restart-PreviousAgent([string[]]$Options) {
+    # The restored daemon verifies its original listener with its own token file.
+    $start='/data/local/tmp/xtest-nova-agent server -d'
+    if($Options.Count){
+        $payload=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($Options -join [char]0)+[char]0))
+        $start="printf %s '$payload' | base64 -d | xargs -0 $start"
+    }
+    & adb -s $script:deviceSerial shell $start | Out-Null
+    if($LASTEXITCODE -ne 0){throw 'Previous Agent did not restart with its recorded configuration'}
+
+    $address='127.0.0.1:7912'
+    $skipPopup=$false
+    for($index=0;$index -lt $Options.Count;$index++){
+        $arg=$Options[$index]
+        if($arg -cmatch '^--?listen=(.+)$'){$address=$matches[1]}
+        elseif($arg -cmatch '^--?listen$'){$index++;$address=$Options[$index]}
+        elseif($arg -cmatch '^--?no-popup(?:=(.+))?$'){
+            $skipPopup=(!$matches[1] -or $matches[1] -in @('true','1','t'))
+        }
+    }
+    # adb forward reaches an IPv4 loopback or wildcard listener. For a
+    # specific device IP the daemon already checked that exact endpoint.
+    if($address -cmatch '^(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::\]|):([0-9]+)$'){
+        $checkPort=Add-ServiceForward 0 ([int]$matches[1])
+        try{Wait-Health $checkPort '' $false -SkipPopup $skipPopup|Out-Null}
+        finally{Invoke-Adb @('forward','--remove',"tcp:$checkPort")|Out-Null}
+    }
+}
 function Stop-Agent {
     & adb -s $script:deviceSerial shell /data/local/tmp/xtest-nova-agent server -d --stop 2>$null|Out-Null
     if($LASTEXITCODE-ne 0){foreach($value in((Get-AgentPid)-split'\s+')){if($value-match'^\d+$'){& adb -s $script:deviceSerial shell kill $value 2>$null|Out-Null}}}
@@ -99,13 +147,13 @@ function Write-DeviceEndpoint([int]$AgentPort){
     if($script:companionPort-gt 0){Write-Host "Companion endpoint: http://127.0.0.1:$($script:companionPort)/"}
     if($script:monitorPort-gt 0){Write-Host "Monitor endpoint: http://127.0.0.1:$($script:monitorPort)/"}
 }
-function Wait-Health([int]$Port,[string]$ExpectedVersion,[bool]$UseLAN=$AllowLAN){
-    $required=@('runtimeBootstrap','runnerPayload','companionPayload','uiautomatorHostPayload','uiautomatorTestPayload')
-    if(-not$NoPopup){$required+='popupOverlayStartup'}
+function Wait-Health([int]$Port,[string]$ExpectedVersion,[bool]$UseLAN=$AllowLAN,[int]$TimeoutSeconds=120,[bool]$SkipPopup=$NoPopup){
+    $required=@('runtimeBootstrap','runnerPayload','companionPayload','companion','uiautomatorHostPayload','uiautomatorTestPayload')
+    if(-not$SkipPopup){$required+='popupOverlayStartup'}
     $requestParameters=@{TimeoutSec=3}
     if($UseLAN){$requestParameters.Headers=@{Authorization="Bearer $script:apiToken"}}
     $popupStableSince=$null
-    $deadline=[DateTime]::UtcNow.AddSeconds(120)
+    $deadline=[DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     do{
         try{
             $health=Invoke-RestMethod "http://127.0.0.1:$Port/v1/health" @requestParameters
@@ -113,7 +161,7 @@ function Wait-Health([int]$Port,[string]$ExpectedVersion,[bool]$UseLAN=$AllowLAN
             $ready=@($components.components|Where-Object{$_.ready}|ForEach-Object{$_.name})
             $missing=@($required|Where-Object{$_-notin$ready})
             $popupStable=$true
-            if(-not$NoPopup){
+            if(-not$SkipPopup){
                 $popupStatus=(Invoke-Adb @('shell','/data/local/tmp/xtest-nova-agent','popup','status')|Out-String)
                 if($popupStatus-notmatch'installed=true'-or$popupStatus-notmatch'running=true'){$popupStableSince=$null;$popupStable=$false}
                 elseif($null-eq$popupStableSince){$popupStableSince=[DateTime]::UtcNow;$popupStable=$false}
@@ -123,7 +171,7 @@ function Wait-Health([int]$Port,[string]$ExpectedVersion,[bool]$UseLAN=$AllowLAN
         }catch{}
         Start-Sleep -Milliseconds 250
     }while([DateTime]::UtcNow-lt$deadline)
-    throw 'Deployed Agent did not report every bundled runtime component ready'
+    throw "Deployed Agent did not report every bundled runtime component ready. Missing: $($missing -join ', ')"
 }
 function Restore-PreviousRuntime {Stop-Agent;if(Test-RemoteFile '/data/local/tmp/xtest-nova-agent.previous'){Invoke-Adb @('shell','cp','-f','/data/local/tmp/xtest-nova-agent.previous','/data/local/tmp/xtest-nova-agent')|Out-Null;Invoke-Adb @('shell','chmod','755','/data/local/tmp/xtest-nova-agent')|Out-Null}}
 function Restore-DeploymentRuntime {Stop-Agent;if($script:agentExisted){Invoke-Adb @('shell','cp','-f','/data/local/tmp/xtest-nova-agent.previous','/data/local/tmp/xtest-nova-agent')|Out-Null;Invoke-Adb @('shell','chmod','755','/data/local/tmp/xtest-nova-agent')|Out-Null}else{Invoke-Adb @('shell','rm','-f','/data/local/tmp/xtest-nova-agent')|Out-Null}}
@@ -156,6 +204,8 @@ if(-not$AllowUnmanifestedArtifacts){
     $item=Get-Item -LiteralPath $agent;if($item.Length -ne $metadata[0].size -or (Get-FileHash -LiteralPath $agent -Algorithm SHA256).Hash -ne $metadata[0].sha256){throw 'Self-contained Agent does not match release manifest'}
 }
 $switchStarted=$false
+$previousOptions=@()
+if($existingPid){$previousOptions=@(Get-RunningAgentArgs $existingPid)}
 try{
     Push-Verified $agent '/data/local/tmp/xtest-nova-agent.staged'
     if($AllowLAN){
@@ -166,6 +216,7 @@ try{
         Invoke-Adb @('shell','chmod','600',$tokenStaged)|Out-Null
         $tokenExisted=Test-RemoteFile $script:remoteTokenPath
     }
+    if((Get-AgentPid) -ne $existingPid){throw 'Running Agent changed while staging the replacement'}
     if($agentExisted){Invoke-Adb @('shell','cp','-f','/data/local/tmp/xtest-nova-agent','/data/local/tmp/xtest-nova-agent.previous')|Out-Null}else{Invoke-Adb @('shell','rm','-f','/data/local/tmp/xtest-nova-agent.previous')|Out-Null}
     $switchStarted=$true;if($existingPid){Stop-Agent;Start-Sleep -Milliseconds 300}
     Invoke-Adb @('shell','mv','-f','/data/local/tmp/xtest-nova-agent.staged','/data/local/tmp/xtest-nova-agent')|Out-Null;Invoke-Adb @('shell','chmod','755','/data/local/tmp/xtest-nova-agent')|Out-Null
@@ -189,10 +240,20 @@ try{
     $failure=$_;$script:apiToken=$null;Remove-DeploymentForwards
     $rollbackErrors=@();$tokenRollbackFailed=$false
     if($tokenSwitchStarted){try{if($tokenExisted){Invoke-Adb @('shell','mv','-f',$tokenBackup,$script:remoteTokenPath)|Out-Null;Invoke-Adb @('shell','chmod','600',$script:remoteTokenPath)|Out-Null}else{Invoke-Adb @('shell','rm','-f',$script:remoteTokenPath)|Out-Null}}catch{$tokenRollbackFailed=$true;$rollbackErrors+="API token rollback failed: $($_.Exception.Message)"}}
-    if($switchStarted){try{Restore-DeploymentRuntime;if($existingPid){Start-Agent $false;$port=Add-Forward;try{Wait-Health $port '' $false|Out-Null}finally{Remove-DeploymentForwards}}}catch{$rollbackErrors+="Agent rollback failed: $($_.Exception.Message)"}}
+    if($switchStarted){
+        try{
+            Restore-DeploymentRuntime
+            if($existingPid){
+                if($tokenRollbackFailed){throw 'Previous token restoration failed; previous Agent was left stopped'}
+                Restart-PreviousAgent $previousOptions
+            }
+        }catch{$rollbackErrors+="Agent rollback failed: $($_.Exception.Message)"}
+    }
     & adb -s $deviceSerial shell rm -f /data/local/tmp/xtest-nova-agent.staged 2>$null|Out-Null
     if($tokenStaged){& adb -s $deviceSerial shell rm -f $tokenStaged 2>$null|Out-Null}
     if($tokenBackup-and-not$tokenRollbackFailed){& adb -s $deviceSerial shell rm -f $tokenBackup 2>$null|Out-Null}
     if($rollbackErrors.Count){throw "$($failure.Exception.Message); $($rollbackErrors-join'; ')"}
     throw $failure
 }
+# A successful deployment can end with a negative optional-file probe.
+exit 0

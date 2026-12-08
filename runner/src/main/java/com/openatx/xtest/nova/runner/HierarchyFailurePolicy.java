@@ -1,104 +1,80 @@
 package com.openatx.xtest.nova.runner;
 
-import java.util.Locale;
+import java.io.IOException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
-/** Conservative recovery for unavailable hierarchy data; it never authorizes coordinate input. */
+/** Recovery while the target's hierarchy is unreadable. */
 final class HierarchyFailurePolicy {
-    enum Action { WAIT, BACK, RELAUNCH }
+    enum Action { WAIT, BACK, RELAUNCH, STOP }
+    enum Surface { UNVERIFIED, TARGET, CHILD }
 
-    static final class Decision {
-        final Action action;
-        final int attempt;
-        Decision(Action action, int attempt) { this.action = action; this.attempt = attempt; }
-    }
-
-    private static final long RELAUNCH_COOLDOWN_MILLIS = 15000L;
-
-    private String pkg = "";
-    private String activity = "";
+    private static final int RELAUNCH_AT = 6;
+    private static final String COMPONENT = "([A-Za-z0-9_.$]+/[A-Za-z0-9_.$]+)";
+    private static final String RECORD = "ActivityRecord\\{(\\S+) (u\\d+) " + COMPONENT + " t(\\d+)(?: d\\d+)?\\}";
+    private static final Pattern RESUMED = Pattern.compile("(?:topResumedActivity|mResumedActivity)\\s*[:=]\\s*" + RECORD);
+    private static final Pattern HIST = Pattern.compile("\\bHist\\s+#(\\d{1,5}):\\s*" + RECORD);
+    private static final Pattern FOCUS = Pattern.compile("(?m)^\\s*mCurrentFocus=(.*)$");
+    private static final Pattern WINDOW = Pattern.compile("Window\\{\\S+ (u\\d+) " + COMPONENT + "\\}");
     private int failures;
-    private long lastRelaunchAt;
 
-    Decision fail(String currentActivity) {
-        String current = currentActivity == null ? "" : currentActivity;
-        String currentPkg = packageName(current);
-        if (!currentPkg.equals(pkg)) {
-            pkg = currentPkg;
-            failures = 0;
-        }
-        activity = current;
+    int attempts() { return failures; }
+
+    long retryMillis() { return 250L << Math.min(3, Math.max(0, failures - 1)); }
+
+    Action fail(ShellInput input, String target, String activity, boolean knownRoot) throws Exception {
         failures++;
-        // Splash/Main dumps dying are an infrastructure failure. Back from a root
-        // activity exits the app and relaunch force-stops it, which is the
-        // restart-close loop seen when `uiautomator dump` is killed.
-        if (isFragileRoot(current)) {
-            return new Decision(Action.WAIT, failures);
+        if (failures != 3 && failures != RELAUNCH_AT) {
+            return failures >= 2 * RELAUNCH_AT ? Action.STOP : Action.WAIT;
         }
-        long now = System.currentTimeMillis();
-        if (failures >= 6 && now - lastRelaunchAt >= RELAUNCH_COOLDOWN_MILLIS) {
-            Decision decision = new Decision(Action.RELAUNCH, failures);
-            lastRelaunchAt = now;
-            reset();
-            return decision;
+        if (activity == null || !activity.startsWith(target + "/")) {
+            return failures == RELAUNCH_AT ? Action.STOP : Action.WAIT;
         }
-        if (failures == 3) return new Decision(Action.BACK, failures);
-        return new Decision(Action.WAIT, failures);
+        Surface surface = Surface.UNVERIFIED;
+        try {
+            String tasks = input.output(2500, "dumpsys", "activity", "activities");
+            // Android versions place mCurrentFocus in different dump sections.
+            String windows = input.output(2500, "dumpsys", "window");
+            surface = surface(target, activity, tasks, windows);
+        } catch (IOException unavailable) {
+            // Missing ownership observations consume the ordinary failure budget.
+        }
+        if (failures == RELAUNCH_AT) return surface == Surface.UNVERIFIED ? Action.STOP : Action.RELAUNCH;
+        boolean launcher = TouchExclusions.canonical(activity).equals(input.launcherComponent);
+        return surface == Surface.CHILD && !knownRoot && !launcher ? Action.BACK : Action.WAIT;
     }
 
-    void reset() { activity = ""; pkg = ""; failures = 0; }
+    void reset() { failures = 0; }
 
-    static String packageName(String activity) {
-        int slash = activity.indexOf('/');
-        return slash > 0 ? activity.substring(0, slash) : activity;
+    static Surface surface(String target, String expected, String tasks, String windows) {
+        String current = TouchExclusions.canonical(expected);
+        Matcher focus = FOCUS.matcher(windows);
+        if (!current.startsWith(target + "/") || !focus.find()) return Surface.UNVERIFIED;
+        Matcher window = WINDOW.matcher(focus.group(1).trim());
+        if (!window.matches() || !current.equals(TouchExclusions.canonical(window.group(2))) || focus.find()) return Surface.UNVERIFIED;
+        Matcher resumed = RESUMED.matcher(tasks);
+        if (!resumed.find() || !current.equals(TouchExclusions.canonical(resumed.group(3)))
+                || !window.group(1).equals(resumed.group(2))) return Surface.UNVERIFIED;
+        String token = resumed.group(1), user = resumed.group(2), task = resumed.group(4);
+        Matcher history = HIST.matcher(tasks);
+        while (history.find()) {
+            if (!token.equals(history.group(2)) || !user.equals(history.group(3)) || !task.equals(history.group(5))
+                    || !current.equals(TouchExclusions.canonical(history.group(4)))) continue;
+            int index = Integer.parseInt(history.group(1));
+            if (index > 0 && history.find() && Integer.parseInt(history.group(1)) == index - 1
+                    && user.equals(history.group(3)) && task.equals(history.group(5))
+                    && history.group(4).startsWith(target + "/")) return Surface.CHILD;
+            break;
+        }
+        return Surface.TARGET;
     }
 
-    static boolean isFragileRoot(String activity) {
-        String name = simpleClassName(activity);
-        return name.equals("splashactivity") || name.equals("startupactivity")
-                || name.equals("welcomeactivity") || name.equals("welcome")
-                || name.equals("loadingactivity") || name.equals("loading")
-                || name.equals("launcher") || name.equals("launcheractivity")
-                || name.equals("mainactivity");
-    }
-
-    static String simpleClassName(String activity) {
-        String value = activity == null ? "" : activity.toLowerCase(Locale.ROOT);
-        int slash = value.lastIndexOf('/');
-        String className = slash >= 0 ? value.substring(slash + 1) : value;
-        int dot = className.lastIndexOf('.');
-        return dot >= 0 ? className.substring(dot + 1) : className;
-    }
-
-    static void selfTest() {
+    static void selfTest() throws Exception {
         HierarchyFailurePolicy policy = new HierarchyFailurePolicy();
-        for (int index = 0; index < 8; index++) {
-            if (policy.fail("com.example/.SplashActivity").action != Action.WAIT)
-                throw new AssertionError("splash hierarchy failure must wait");
+        for (int i = 1; i <= RELAUNCH_AT; i++) {
+            Action expected = i == RELAUNCH_AT ? Action.STOP : Action.WAIT;
+            if (policy.fail(null, "test.app", "", false) != expected)
+                throw new AssertionError("hierarchy failure exceeded its ownership budget");
         }
-        if (policy.fail("com.example/.MainActivity").action != Action.WAIT)
-            throw new AssertionError("root MainActivity hierarchy failure must not back or relaunch");
-        if (isFragileRoot("painting.scan.identifier.estimate.app/com.bc.artora.startup.ui.VipPaywallActivity"))
-            throw new AssertionError("package path startup must not mark inner pages fragile");
-        if (!isFragileRoot("painting.scan.identifier.estimate.app/com.bc.artora.SplashActivity")
-                || !isFragileRoot("com.mi.android.globallauncher/com.miui.home.launcher.Launcher"))
-            throw new AssertionError("splash and home launcher must stay fragile");
-        policy = new HierarchyFailurePolicy();
-        if (policy.fail("com.example/.startup.ui.VipPaywallActivity").action != Action.WAIT
-                || policy.fail("com.example/.startup.ui.VipPaywallActivity").action != Action.WAIT
-                || policy.fail("com.example/.startup.ui.VipPaywallActivity").action != Action.BACK)
-            throw new AssertionError("inner startup-package page must keep Back recovery");
-        policy = new HierarchyFailurePolicy();
-        if (policy.fail("com.example/.DetailActivity").action != Action.WAIT || policy.fail("com.example/.DetailActivity").action != Action.WAIT)
-            throw new AssertionError("hierarchy failure waited for the wrong number of attempts");
-        if (policy.fail("com.example/.DetailActivity").action != Action.BACK)
-            throw new AssertionError("hierarchy failure did not use bounded Back recovery");
-        policy.fail("com.example/.DetailActivity");
-        policy.fail("com.example/.DetailActivity");
-        if (policy.fail("com.example/.DetailActivity").action != Action.RELAUNCH)
-            throw new AssertionError("hierarchy failure did not finish with relaunch recovery");
-        if (policy.fail("com.example/.Other").attempt != 1)
-            throw new AssertionError("hierarchy failure budget did not reset across activities");
-        if (policy.fail("com.example/.Other").action != Action.WAIT || policy.fail("com.example/.Other").action != Action.BACK)
-            throw new AssertionError("relaunch cooldown must keep waiting instead of force-stopping again");
     }
 }

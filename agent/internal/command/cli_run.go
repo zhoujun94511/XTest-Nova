@@ -20,7 +20,7 @@ func Run(ctx context.Context, invocation Invocation, baseURL string, client *htt
 	if client == nil {
 		client = &http.Client{}
 	}
-	runner := &cliRunner{baseURL: strings.TrimRight(baseURL, "/"), client: client, output: output, json: invocation.JSON}
+	runner := &cliRunner{baseURL: strings.TrimRight(baseURL, "/"), client: client, output: output, json: invocation.JSON, writeFile: writeDeviceFile}
 	switch invocation.Kind {
 	case Doctor:
 		return runner.doctor(ctx)
@@ -70,10 +70,11 @@ func Run(ctx context.Context, invocation Invocation, baseURL string, client *htt
 }
 
 type cliRunner struct {
-	baseURL string
-	client  *http.Client
-	output  io.Writer
-	json    bool
+	baseURL   string
+	client    *http.Client
+	output    io.Writer
+	json      bool
+	writeFile func(string, []byte) error
 }
 
 type executionIdentity struct {
@@ -226,7 +227,7 @@ func traversalGuardBody(invocation Invocation) map[string]any {
 	if cases == nil {
 		cases = []TargetCase{}
 	}
-	return map[string]any{
+	body := map[string]any{
 		"renderFallbackMode": render,
 		"lowBatteryExit":     invocation.LowBatteryExit,
 		"minBatteryPercent":  invocation.MinBattery,
@@ -235,6 +236,13 @@ func traversalGuardBody(invocation Invocation) map[string]any {
 		"controlBlacklist":   blocked,
 		"targetCases":        cases,
 	}
+	if invocation.RequireFullDuration {
+		body["requireFullDuration"] = true
+	}
+	if invocation.PickerFixtureSHA256 != "" {
+		body["pickerFixtureSha256"] = invocation.PickerFixtureSHA256
+	}
+	return body
 }
 
 func (r *cliRunner) previewOnlyJSON(ctx context.Context, packageName string) error {
@@ -431,7 +439,7 @@ func (r *cliRunner) pull(ctx context.Context, directory, destination string) err
 	if err != nil {
 		return err
 	}
-	if err := writeDeviceFile(target, raw); err != nil {
+	if err := r.writeFile(target, raw); err != nil {
 		return err
 	}
 	if r.json {
@@ -454,7 +462,7 @@ func (r *cliRunner) saveBinary(ctx context.Context, method, endpoint string, bod
 	if err != nil {
 		return err
 	}
-	if err := writeDeviceFile(target, raw); err != nil {
+	if err := r.writeFile(target, raw); err != nil {
 		return err
 	}
 	if r.json {
@@ -620,15 +628,23 @@ func formatPerf(raw []byte) string {
 }
 
 func formatVerdict(raw []byte) string {
+	type assessment struct {
+		Status string `json:"status"`
+		Reason string `json:"reason"`
+	}
 	var report struct {
-		Package string `json:"package"`
-		Verdict struct {
-			Status string `json:"status"`
-			Reason string `json:"reason"`
-		} `json:"verdict"`
+		Package       string     `json:"package"`
+		Verdict       assessment `json:"verdict"`
+		RunnerQuality struct {
+			Continuity *assessment `json:"continuity"`
+		} `json:"runnerQuality"`
 	}
 	_ = json.Unmarshal(raw, &report)
-	return fmt.Sprintf("package=%s verdict=%s reason=%s\n", report.Package, report.Verdict.Status, report.Verdict.Reason)
+	line := fmt.Sprintf("package=%s verdict=%s reason=%s\n", report.Package, report.Verdict.Status, report.Verdict.Reason)
+	if c := report.RunnerQuality.Continuity; c != nil {
+		line += fmt.Sprintf("explorationContinuity=%s reason=%s\n", c.Status, c.Reason)
+	}
+	return line
 }
 
 func formatPackages(raw []byte) string {

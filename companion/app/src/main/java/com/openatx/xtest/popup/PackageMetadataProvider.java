@@ -84,6 +84,7 @@ public final class PackageMetadataProvider extends ContentProvider {
         final byte[] data;
         try {
             if ("activities".equals(operation)) data = activities(packageName);
+            else if ("activity-metadata".equals(operation)) data = activityMetadata(packageName);
             else if ("icon".equals(operation)) data = icon(packageName);
             else if ("labels".equals(operation)) data = labels(packageName);
             else if ("catalog".equals(operation) && "launchable".equals(packageName)) data = catalog();
@@ -119,18 +120,46 @@ public final class PackageMetadataProvider extends ContentProvider {
         return output.toString().getBytes(StandardCharsets.UTF_8);
     }
 
+    @SuppressWarnings("deprecation")
+    private byte[] activityMetadata(String packageName) throws PackageManager.NameNotFoundException, IOException {
+        PackageManager manager = getContext().getPackageManager();
+        PackageInfo info = manager.getPackageInfo(packageName, PackageManager.GET_ACTIVITIES | PackageManager.MATCH_DISABLED_COMPONENTS);
+        JSONArray output = new JSONArray();
+        try {
+            if (info.activities != null) {
+                for (ActivityInfo activity : info.activities) {
+                    if (activity == null || activity.name == null || activity.name.trim().isEmpty()) continue;
+                    JSONObject item = new JSONObject();
+                    item.put("name", activity.name.trim());
+                    item.put("exported", activity.exported);
+                    item.put("enabled", activity.enabled);
+                    if (activity.permission != null && !activity.permission.trim().isEmpty()) {
+                        item.put("permission", activity.permission.trim());
+                    }
+                    output.put(item);
+                }
+            }
+            return output.toString().getBytes(StandardCharsets.UTF_8);
+        } catch (JSONException error) {
+            throw new IOException("activity metadata encoding failed", error);
+        }
+    }
+
     private byte[] icon(String packageName) throws PackageManager.NameNotFoundException, IOException {
         Drawable icon = getContext().getPackageManager().getApplicationIcon(packageName);
         Bitmap bitmap = Bitmap.createBitmap(ICON_SIZE, ICON_SIZE, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(bitmap);
-        canvas.drawColor(Color.WHITE);
-        int inset = ICON_SIZE / 16;
-        icon.setBounds(inset, inset, ICON_SIZE - inset, ICON_SIZE - inset);
-        icon.draw(canvas);
-        ByteArrayOutputStream output = new ByteArrayOutputStream();
-        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output)) throw new IOException("package icon encoding failed");
-        bitmap.recycle();
-        return output.toByteArray();
+        try {
+            Canvas canvas = new Canvas(bitmap);
+            canvas.drawColor(Color.WHITE);
+            int inset = ICON_SIZE / 16;
+            icon.setBounds(inset, inset, ICON_SIZE - inset, ICON_SIZE - inset);
+            icon.draw(canvas);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 85, output)) throw new IOException("package icon encoding failed");
+            return output.toByteArray();
+        } finally {
+            bitmap.recycle();
+        }
     }
 
     private byte[] labels(String packageName) throws PackageManager.NameNotFoundException, IOException {

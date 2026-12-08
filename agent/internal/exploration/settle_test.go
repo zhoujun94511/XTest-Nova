@@ -2,11 +2,99 @@ package exploration
 
 import (
 	"context"
-	"fmt"
-	"sync"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestBusinessLoadingWaitEndsOnWorkAndHasOneDeadline(t *testing.T) {
+	const progress = `<node class="android.widget.ProgressBar" package="example" visible-to-user="true" bounds="[1,1][30,30]"/>`
+	const button = `<node class="android.widget.Button" package="example" text="Inspect" clickable="true" visible-to-user="true" bounds="[40,40][80,80]"/>`
+	parse := func(xml string) Analysis {
+		t.Helper()
+		a, err := Analyze("<hierarchy>"+xml+"</hierarchy>", "example", Rules{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	const activity = "example/.Screen"
+	at := time.Now().UTC()
+	for _, tc := range []struct {
+		name, xml string
+		wait      bool
+	}{
+		{"empty spinner", progress, true},
+		{"back and spinner", progress + strings.Replace(button, "Inspect", "Back", 1), true},
+		{"ordinary work", progress + button, false},
+		{"foreign spinner", strings.Replace(progress, `package="example"`, `package="other"`, 1), false},
+		{"invisible spinner", strings.Replace(progress, `visible-to-user="true"`, `visible-to-user="false"`, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := New(nil, nil, nil)
+			a := parse(tc.xml)
+			if got := m.loadingWaitRemaining(&runLoop{}, activity, a, at); (got > 0) != tc.wait {
+				t.Fatalf("wait=%v actions=%+v", got, a.Actions)
+			}
+		})
+	}
+	m := New(nil, nil, nil)
+	loop := &runLoop{}
+	spinner := parse(progress)
+	spinner.Actions = []Action{{Type: "tap", Policy: "visible_leaf_probe"}}
+	if got := m.loadingWaitRemaining(loop, activity, spinner, at); got != initialAsyncSettleDuration {
+		t.Fatal(got)
+	}
+	m.observeLoadingFocus(loop, "example", "", "", at.Add(time.Second))
+	spinner.Fingerprint = "next-animation-frame"
+	if got := m.loadingWaitRemaining(loop, activity, spinner, at.Add(7*time.Second)); got != time.Second {
+		t.Fatal("animated spinner restarted the wait", got)
+	}
+	for _, elapsed := range []time.Duration{8 * time.Second, 10 * time.Second} {
+		if m.loadingWaitRemaining(loop, activity, spinner, at.Add(elapsed)) != 0 {
+			t.Fatal("deadline failed to release ordinary recovery")
+		}
+	}
+	if waits := m.State().LoadingWaits; len(waits) != 1 || waits[0].Outcome != "timeout" || waits[0].EndedAt.Sub(waits[0].StartedAt) != 8*time.Second {
+		t.Fatal(waits)
+	}
+	m.loadingWaitRemaining(loop, activity, parse(progress+button), at.Add(12*time.Second))
+	for _, tc := range []struct{ pkg, activity, outcome string }{
+		{"example", "example/.Next", "activity_changed"}, {"external", "external/.Picker", "external"}, {"example", activity, "ready"},
+	} {
+		m.loadingWaitRemaining(loop, activity, spinner, at.Add(13*time.Second))
+		m.observeLoadingFocus(loop, "example", tc.pkg, tc.activity, at.Add(14*time.Second))
+		if tc.outcome == "ready" {
+			m.loadingWaitRemaining(loop, activity, parse(progress+button), at.Add(14*time.Second))
+		}
+		waits := m.State().LoadingWaits
+		if got := waits[len(waits)-1]; got.Outcome != tc.outcome || got.EndedAt.Sub(got.StartedAt) != time.Second {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestExhaustionRecoveryCarriesObservedStart(t *testing.T) {
+	m := New(nil, nil, nil)
+	config := Config{Package: "example"}
+	loop := &runLoop{pending: -1}
+	const activity = "example/.Branch"
+	a := Analysis{Fingerprint: "empty"}
+	node := m.recordPageLocked(config, &a, activity, loop)
+	start := time.Now().UTC()
+	m.chooseActionLocked(config, node, a, activity, loop)
+	first := loop.recoverySource.BlockedSince
+	if first.Before(start) || first.After(time.Now()) {
+		t.Fatal(first)
+	}
+	m.recordPageLocked(config, &a, activity, loop)
+	m.chooseActionLocked(config, node, a, activity, loop)
+	m.noteRecovery(loop.recoverySource, "escape_back", "", time.Now().UTC(), nil)
+	if !m.State().RecoveryActions[0].BlockedSince.Equal(first) {
+		t.Fatal("recovery lost the first exhausted observation")
+	}
+}
 
 func TestSettleReleasesOnActivityOrWindowChange(t *testing.T) {
 	now := time.Unix(100, 0)
@@ -58,61 +146,57 @@ func TestStartupHoldIgnoresSingleRelayout(t *testing.T) {
 
 func TestColdRelaunchRearmsStartupHold(t *testing.T) {
 	now := time.Unix(100, 0)
-	loop := &runLoop{startupReleased: true, initialSettleUntil: now, startupGeneration: pageGeneration{activity: "com.example/.SplashActivity", windowVersion: "4"}, emptyCaptures: 3, exhaustedCaptures: 2, exhaustedFingerprint: "old"}
+	loop := &runLoop{startupReleased: true, initialSettleUntil: now, startupGeneration: pageGeneration{activity: "com.example/.SplashActivity", windowVersion: "4"}, emptyCaptures: 3, exhaustedCaptures: 2, exhaustedSemantic: "old"}
 	armStartupHold(loop, now)
 	var baseline pageGeneration
 	if !observeStartup(now, loop.initialSettleUntil, "com.example/.SplashActivity", &baseline, &loop.startupReleased, pageGeneration{activity: "com.example/.SplashActivity", windowVersion: "9"}) || loop.startupReleased {
 		t.Fatal("relaunch did not hold the new splash")
 	}
-	if loop.emptyCaptures != 0 || loop.exhaustedCaptures != 0 || loop.exhaustedFingerprint != "" {
+	if loop.emptyCaptures != 0 || loop.exhaustedCaptures != 0 || loop.exhaustedSemantic != "" {
 		t.Fatal("relaunch kept the previous empty-page exhaustion")
 	}
 }
 
-type relayoutFocusDevice struct {
-	mu      sync.Mutex
-	version int
+type tokenFocusDevice struct {
+	fakeDevice
+	token     string
+	nextToken string
 }
 
-func (d *relayoutFocusDevice) Hierarchy(context.Context) (string, error) { return pageA, nil }
-func (*relayoutFocusDevice) ForegroundPackage(context.Context) (string, error) {
-	return "com.example", nil
-}
-func (*relayoutFocusDevice) ForegroundActivity(context.Context) (string, error) {
-	return "com.example/com.example.MainActivity", nil
-}
-func (d *relayoutFocusDevice) ForegroundFocus(context.Context) (string, string, error) {
-	d.mu.Lock()
-	d.version++
-	version := d.version
-	d.mu.Unlock()
-	return "com.example/com.example.MainActivity", fmt.Sprintf("%d", version), nil
-}
-func (d *relayoutFocusDevice) Run(_ context.Context, name string, args ...string) (string, error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return "", nil
-}
-func (*relayoutFocusDevice) RunBytes(context.Context, string, ...string) ([]byte, error) {
-	return nil, nil
+func (d *tokenFocusDevice) ForegroundFocus(context.Context) (string, string, error) {
+	return "com.example/com.example.MainActivity", d.token, nil
 }
 
-func TestRelayoutSequenceDoesNotInvalidateCapture(t *testing.T) {
-	device := &relayoutFocusDevice{}
+func (d *tokenFocusDevice) Hierarchy(context.Context) (string, error) {
+	d.token = d.nextToken
+	return pageA, nil
+}
+
+func TestCaptureAndInputCheckWindowReplacement(t *testing.T) {
+	device := &tokenFocusDevice{token: "A", nextToken: "B"}
 	manager := New(device, device, device)
-	if _, err := manager.Start(Config{RequestID: "relayout-capture", Package: "com.example", MaxSteps: 1, IntervalMillis: 100, Execute: true}); err != nil {
+	ctx := context.Background()
+	if _, _, _, _, err := manager.capture(ctx); !errors.Is(err, errUnstableCapture) {
+		t.Fatalf("window changed mid-capture: %v", err)
+	}
+	_, activity, token, _, err := manager.capture(ctx)
+	if err != nil || token != "B" {
+		t.Fatalf("stable capture token=%q err=%v", token, err)
+	}
+	config := Config{Package: "com.example"}
+	if _, err := manager.validateDispatch(ctx, config, activity, token, "fp", nil, childDispatchNone); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(6 * time.Second)
-	for time.Now().Before(deadline) && manager.State().Steps < 1 {
-		time.Sleep(10 * time.Millisecond)
+	device.token = "C"
+	if _, err := manager.validateDispatch(ctx, config, activity, token, "fp", nil, childDispatchNone); err == nil {
+		t.Fatal("input accepted for replaced window")
 	}
-	stopContext, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, _ = manager.Stop(stopContext)
-	state := manager.State()
-	if state.StopReason == "unstable_capture_limit" || state.Steps < 1 {
-		t.Fatalf("state=%#v", state)
+	if _, err := manager.validateSpecialObservation(ctx, config, SpecialEvent{Foreground: "com.example"}, activity, token, false, nil); err == nil {
+		t.Fatal("special input accepted for replaced window")
+	}
+	device.token = ""
+	if _, err := manager.validateDispatch(ctx, config, activity, "", "fp", nil, childDispatchNone); err != nil {
+		t.Fatal("missing tokens broke legacy foreground provider", err)
 	}
 }
 

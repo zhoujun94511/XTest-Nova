@@ -180,20 +180,47 @@ func (a *API) stopServices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.shuttingDown = true
-	var explorerErr error
+	var explorerErr, recordErr, replayErr, soakErr error
 	if a.explorer != nil {
 		_, explorerErr = a.explorer.Stop(r.Context())
 	}
+	if a.recordReplay != nil {
+		if rec := a.recordReplay.RecordingState(); rec.Running || rec.Stopping || rec.Finalizing {
+			_, recordErr = a.recordReplay.StopRecording(r.Context())
+		}
+		if rep := a.recordReplay.ReplayState(); rep.Running || rep.Stopping || rep.Finalizing {
+			_, replayErr = a.recordReplay.StopReplay(r.Context())
+		}
+	}
+	if a.soak != nil {
+		soakErr = a.StopSoak(r.Context())
+	}
+	if closer, ok := a.scrcpy.(interface{ Close() }); ok && closer != nil {
+		closer.Close()
+	}
 	runnerErr, runnerFinalizeErr := a.stopRunnerForShutdown()
-	automationErr := a.automation.Stop(r.Context())
-	_, touchErr := a.minitouch.Stop()
-	_, popupErr := a.popup.Stop()
-	_, recorderErr := a.recorder.Stop()
-	_, performanceErr := a.performance.Stop(r.Context())
-	backgroundErr := a.background.StopAll(r.Context())
-	if runnerErr != nil || runnerFinalizeErr != nil || automationErr != nil || touchErr != nil || popupErr != nil || recorderErr != nil || explorerErr != nil || performanceErr != nil || backgroundErr != nil {
+	var automationErr, touchErr, popupErr, recorderErr, performanceErr, backgroundErr error
+	if a.automation != nil {
+		automationErr = a.automation.Stop(r.Context())
+	}
+	if a.minitouch != nil {
+		_, touchErr = a.minitouch.Stop()
+	}
+	if a.popup != nil {
+		_, popupErr = a.popup.Stop()
+	}
+	if a.recorder != nil {
+		recorderErr = a.recorder.StopForShutdown()
+	}
+	if a.performance != nil {
+		_, performanceErr = a.performance.Stop(r.Context())
+	}
+	if a.background != nil {
+		backgroundErr = a.background.StopAll(r.Context())
+	}
+	if runnerErr != nil || runnerFinalizeErr != nil || automationErr != nil || touchErr != nil || popupErr != nil || recorderErr != nil || explorerErr != nil || performanceErr != nil || backgroundErr != nil || recordErr != nil || replayErr != nil || soakErr != nil {
 		a.shuttingDown = false
-		fail(w, 500, fmt.Errorf("runner=%v runnerFinalization=%v automation=%v minitouch=%v popup=%v screenrecord=%v exploration=%v performance=%v background=%v", runnerErr, runnerFinalizeErr, automationErr, touchErr, popupErr, recorderErr, explorerErr, performanceErr, backgroundErr))
+		fail(w, 500, fmt.Errorf("runner=%v runnerFinalization=%v automation=%v minitouch=%v popup=%v screenrecord=%v exploration=%v performance=%v background=%v record=%v replay=%v soak=%v", runnerErr, runnerFinalizeErr, automationErr, touchErr, popupErr, recorderErr, explorerErr, performanceErr, backgroundErr, recordErr, replayErr, soakErr))
 		return
 	}
 	_, _ = w.Write([]byte("Finished!"))

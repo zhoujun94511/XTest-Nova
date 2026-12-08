@@ -21,6 +21,10 @@ func TestFocusedTextRejectsSensitiveMetadataWhenPasswordFlagIsFalse(t *testing.T
 	for _, document := range []string{
 		`<hierarchy><node text="plaintext-secret" class="android.widget.EditText" resource-id="com.example:id/password" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
 		`<hierarchy><node text="123456" class="android.widget.EditText" content-desc="OTP verification code" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
+		`<hierarchy><node text="123456" class="android.widget.EditText" content-desc="パスワードを入力" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
+		`<hierarchy><node text="123456" class="android.widget.EditText" content-desc="비밀번호 입력" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
+		`<hierarchy><node text="123456" class="android.widget.EditText" content-desc="Mot de passe" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
+		`<hierarchy><node text="123456" class="android.widget.EditText" content-desc="كلمة المرور" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
 		`<hierarchy><node text="••••" class="android.widget.EditText" focused="true" password="false" bounds="[0,0][10,10]"/></hierarchy>`,
 	} {
 		if _, _, err := focusedText(document, 100, 100); err == nil {

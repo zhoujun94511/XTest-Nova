@@ -21,6 +21,7 @@ type Config struct {
 	RunnerClasspath    string
 	CompanionAPK       string
 	ConfigPath         string
+	LexiconPath        string
 	StopFile           string
 	LogFile            string
 	UnsafeLegacyAPI    bool
@@ -38,6 +39,7 @@ func Default() Config {
 		RunnerClasspath: "/data/local/tmp/xtest-nova-runner.jar",
 		CompanionAPK:    "/data/local/tmp/xtest-nova-companion.apk",
 		ConfigPath:      "/data/local/tmp/xtest-nova-config.json",
+		LexiconPath:     "/data/local/tmp/xtest-nova-lexicon.json",
 		StopFile:        "/data/local/tmp/.xtest-nova-monkey.stop",
 		LogFile:         "/data/local/tmp/xtest-nova-monkey.log", CommandTimeout: 15 * time.Second,
 		HierarchyProvider: "system", UiAutomatorAddress: "127.0.0.1:9009",
@@ -56,6 +58,7 @@ func Parse(args []string, output io.Writer) (Config, error) {
 	set.StringVar(&cfg.RunnerClasspath, "runner-classpath", cfg.RunnerClasspath, "Nova Runner jar")
 	set.StringVar(&cfg.CompanionAPK, "companion-apk", cfg.CompanionAPK, "Nova Companion APK staged on device")
 	set.StringVar(&cfg.ConfigPath, "config-path", cfg.ConfigPath, "Companion configuration")
+	set.StringVar(&cfg.LexiconPath, "lexicon-path", cfg.LexiconPath, "Optional exploration lexicon JSON override path")
 	set.StringVar(&cfg.StopFile, "runner-stop-file", cfg.StopFile, "Runner stop marker")
 	set.StringVar(&cfg.LogFile, "runner-log-file", cfg.LogFile, "Runner log")
 	set.BoolVar(&cfg.UnsafeLegacyAPI, "legacy-unsafe-api", false, "Enable arbitrary shell compatibility API")

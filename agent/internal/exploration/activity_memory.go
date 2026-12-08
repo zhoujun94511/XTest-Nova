@@ -8,6 +8,7 @@ import (
 	"strconv"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifacts"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 const activityMemorySchema = "xtest-nova-activity-memory/v1"
@@ -42,7 +43,7 @@ type activityMemoryTarget struct {
 }
 
 func activityMemoryPath(root, packageName string, versionCode int64) string {
-	if root == "" || !packagePattern.MatchString(packageName) || versionCode <= 0 {
+	if root == "" || !sessionpolicy.ValidPackage(packageName) || versionCode <= 0 {
 		return ""
 	}
 	return filepath.Join(root, packageName, "ActivityMemory", strconv.FormatInt(versionCode, 10)+".json")

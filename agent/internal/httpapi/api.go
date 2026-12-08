@@ -18,6 +18,7 @@ import (
 	"github.com/zhoujun94511/xtest-nova/agent/internal/apps"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifactcatalog"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifacts"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/automation"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/autopopup"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/buildinfo"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/componenthealth"
@@ -96,41 +97,43 @@ type ScrcpyController interface {
 	ServeWebSocket(http.ResponseWriter, *http.Request, string, string)
 }
 type API struct {
-	device            Device
-	runner            Runner
-	store             *configstore.Store
-	apps              Applications
-	files             FileSystem
-	automation        Automation
-	system            *novasystem.Service
-	companionAPK      string
-	tasks             *tasks.Manager
-	minitouch         *minitouch.Manager
-	popup             *autopopup.Manager
-	events            *events.Hub
-	monitor           *monitor.Service
-	recorder          *screenrecord.Manager
-	scrcpy            ScrcpyController
-	explorer          *exploration.Manager
-	recordReplay      *recordreplay.Manager
-	performance       *perflog.Manager
-	background        *legacyexec.Background
-	terminal          *legacyterm.Handler
-	unsafe            bool
-	legacyUiAutomator bool
-	executionMu       sync.Mutex
-	shuttingDown      bool
-	monkeyTargetMu    sync.Mutex
-	monkeyTarget      *monkeyTargetPlan
-	shutdownMu        sync.RWMutex
-	shutdown          func()
-	startedAt         time.Time
-	components        *componenthealth.Registry
-	artifactIndex     *artifactcatalog.Catalog
-	logs              *logview.Reader
-	soak              *diagnosticsoak.Manager
-	executionOwner    *execution.Coordinator
-	lanAuth           *lanAuth
+	device                     Device
+	runner                     Runner
+	store                      *configstore.Store
+	apps                       Applications
+	files                      FileSystem
+	automation                 Automation
+	system                     *novasystem.Service
+	companionAPK               string
+	tasks                      *tasks.Manager
+	minitouch                  *minitouch.Manager
+	popup                      *autopopup.Manager
+	events                     *events.Hub
+	monitor                    *monitor.Service
+	recorder                   *screenrecord.Manager
+	scrcpy                     ScrcpyController
+	explorer                   *exploration.Manager
+	recordReplay               *recordreplay.Manager
+	performance                *perflog.Manager
+	background                 *legacyexec.Background
+	terminal                   *legacyterm.Handler
+	unsafe                     bool
+	legacyUiAutomator          bool
+	executionMu                sync.Mutex
+	pickerMu                   sync.Mutex
+	pickerSession, pickerPhase string
+	shuttingDown               bool
+	monkeyTargetMu             sync.Mutex
+	monkeyTarget               *monkeyTargetPlan
+	shutdownMu                 sync.RWMutex
+	shutdown                   func()
+	startedAt                  time.Time
+	components                 *componenthealth.Registry
+	artifactIndex              *artifactcatalog.Catalog
+	logs                       *logview.Reader
+	soak                       *diagnosticsoak.Manager
+	executionOwner             *execution.Coordinator
+	lanAuth                    *lanAuth
 }
 
 func (a *API) SetShutdown(shutdown func()) {
@@ -169,6 +172,9 @@ func New(d Device, r Runner, s *configstore.Store, applications Applications, fi
 	}
 	if recordReplay != nil {
 		recordReplay.SetExecutionCoordinator(owner)
+		if systemService != nil {
+			recordReplay.SetPerformanceCollector(systemService)
+		}
 	}
 	performance := perflog.New(artifacts.Root, systemService)
 	performance.SetExecutionCoordinator(owner)
@@ -190,6 +196,16 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 func fail(w http.ResponseWriter, status int, e error) {
 	writeJSON(w, status, map[string]any{"success": false, "error": e.Error()})
+}
+
+func failHierarchy(w http.ResponseWriter, defaultStatus int, err error) {
+	if errors.Is(err, automation.ErrUiAutomationDisconnected) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"success": false, "error": err.Error(), "code": automation.CodeUiAutomationDisconnected,
+		})
+		return
+	}
+	fail(w, defaultStatus, err)
 }
 
 func requestErrorStatus(err error) int {
@@ -248,12 +264,21 @@ func (a *API) Primary() http.Handler {
 	})
 	m.HandleFunc("GET /v1/health", func(w http.ResponseWriter, _ *http.Request) {
 		monitorReady := a.monitor == nil || a.monitor.Ready()
+		ready := map[string]bool{"agent": true, "monitor": monitorReady}
 		status, code := "ok", http.StatusOK
+		if a.components != nil {
+			if companion, ok := a.components.Get("companion"); ok {
+				ready["companion"] = companion.Ready
+				if !companion.Ready {
+					status = "degraded"
+				}
+			}
+		}
 		if !monitorReady {
 			status = "degraded"
 		}
 		w.Header().Set("X-XTest-Version", Version)
-		writeJSON(w, code, map[string]any{"status": status, "version": Version, "time": time.Now().UTC(), "ready": map[string]bool{"agent": true, "monitor": monitorReady}})
+		writeJSON(w, code, map[string]any{"status": status, "version": Version, "time": time.Now().UTC(), "ready": ready})
 	})
 	m.HandleFunc("GET /v1/auth/lan/status", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -272,6 +297,8 @@ func (a *API) Primary() http.Handler {
 	m.HandleFunc("/v1/monkey/runs/current", a.monkey)
 	m.HandleFunc("POST /v1/monkey/target-case", a.runMonkeyTargetCase)
 	m.HandleFunc("POST /v1/monkey/input-text", a.runMonkeyInputText)
+	m.HandleFunc("POST /v1/monkey/gesture", a.runMonkeyGesture)
+	m.HandleFunc("POST /v1/monkey/picker", a.runMonkeyPicker)
 	a.registerAppFileAutomationRoutes(m)
 	a.registerDeviceProcessRoutes(m)
 	a.registerTaskSessionRoutes(m)
@@ -324,7 +351,7 @@ func (a *API) capabilities(w http.ResponseWriter, _ *http.Request) {
 func (a *API) rawHierarchy(w http.ResponseWriter, r *http.Request) {
 	xml, err := a.automation.Hierarchy(r.Context())
 	if err != nil {
-		fail(w, http.StatusInternalServerError, err)
+		failHierarchy(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
@@ -460,9 +487,11 @@ func (a *API) monkey(w http.ResponseWriter, r *http.Request) {
 		if a.explorer != nil {
 			state := a.explorer.State()
 			if state.Running || state.Stopping || state.Finalizing {
+				// Release executionMu before waiting on StopOwned (which may block
+				// while artifacts finalize) so other control endpoints are not stalled.
+				a.executionMu.Unlock()
 				sessionID, ownerToken := executionCredentials(r)
 				stopped, err := a.explorer.StopOwned(r.Context(), sessionID, ownerToken)
-				a.executionMu.Unlock()
 				if err != nil {
 					fail(w, http.StatusConflict, err)
 					return
@@ -561,62 +590,63 @@ func (a *API) monkey(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusConflict, map[string]any{"success": false, "error": "random runner session already active"})
 			return
 		}
-		if a.explorer != nil {
-			if c.DurationSeconds < 60 {
-				c.DurationSeconds = 60
-			}
-			if e = c.Validate(); e != nil {
-				a.executionMu.Unlock()
-				fail(w, http.StatusBadRequest, e)
-				return
-			}
-			interval := c.ThrottleMillis
-			if interval < 100 {
-				interval = 100
-			}
-			mode := c.RenderFallbackMode
-			if mode == "" {
-				mode = "bounded"
-			}
-			cases := make([]exploration.TargetCase, 0, len(c.TargetCases))
-			for _, target := range c.TargetCases {
-				cases = append(cases, exploration.TargetCase{Activity: target.Activity, Task: target.Task, Case: target.Case})
-			}
-			graph := exploration.Config{
-				RequestID: c.RequestID, Package: c.Package, DurationSeconds: c.DurationSeconds,
-				IntervalMillis: interval, Seed: c.Seed, Execute: true,
-				EnableScroll: true, EnableBacktrack: true, RecoverPopups: true,
-				ActivityMode: c.ActivityMode, Activities: c.Activities, ControlBlacklist: c.ControlBlacklist,
-				RenderFallbackMode: mode, LowBatteryExit: c.LowBatteryExit, MinBattery: c.MinBattery,
-				TargetCases:   cases,
-				InputStrategy: exploration.InputStrategy{CasesPerField: c.InputCasesPerField, MaxLength: c.InputMaxLength},
-			}
-			if graph.VersionCode <= 0 && a.apps != nil {
-				if info, err := a.apps.Info(r.Context(), graph.Package); err == nil && info.VersionCode > 0 {
-					graph.VersionCode = info.VersionCode
-				}
-			}
-			if plan != nil {
-				a.setMonkeyTargetPlan(plan)
-				a.explorer.SetTargetReplay(a.playPreparedTarget)
-			} else {
-				a.clearMonkeyTargetPlan()
-				a.explorer.SetTargetReplay(nil)
-			}
-			state, err := a.explorer.Start(graph)
+		if c.DurationSeconds < 60 {
+			c.DurationSeconds = 60
+		}
+		if e = c.Validate(); e != nil {
 			a.executionMu.Unlock()
-			if err != nil {
-				if plan != nil {
-					a.clearMonkeyTargetPlan()
-				}
-				fail(w, http.StatusConflict, err)
-				return
-			}
-			writeJSON(w, http.StatusAccepted, state)
+			fail(w, http.StatusBadRequest, e)
 			return
 		}
+		interval := c.ThrottleMillis
+		if interval < 100 {
+			interval = 100
+		}
+		mode := c.RenderFallbackMode
+		if mode == "" {
+			mode = "bounded"
+		}
+		cases := make([]exploration.TargetCase, 0, len(c.TargetCases))
+		for _, target := range c.TargetCases {
+			cases = append(cases, exploration.TargetCase{Activity: target.Activity, Task: target.Task, Case: target.Case})
+		}
+		graph := exploration.Config{
+			RequestID: c.RequestID, Package: c.Package, DurationSeconds: c.DurationSeconds,
+			RequireFullDuration: c.RequireFullDuration,
+			PickerFixtureSHA256: c.PickerFixtureSHA256,
+			IntervalMillis:      interval, Seed: c.Seed, Execute: true, SkipScreenshots: c.SkipScreenshots,
+			BusinessScope: c.BusinessScope,
+			ActivityMode:  c.ActivityMode, Activities: c.Activities, ControlBlacklist: c.ControlBlacklist,
+			BlockedRegions: c.BlockedRegions, HandoffActivities: c.HandoffActivities, StopOnScreenOff: c.StopOnScreenOff, AdvancedGestures: c.AdvancedGestures,
+			RenderFallbackMode: mode, LowBatteryExit: c.LowBatteryExit, MinBattery: c.MinBattery,
+			TargetCases:   cases,
+			InputStrategy: exploration.InputStrategy{CasesPerField: c.InputCasesPerField, MaxLength: c.InputMaxLength},
+		}
+		defaults := exploration.DefaultConfig()
+		switches := struct {
+			Scroll    bool `json:"enableScroll"`
+			Backtrack bool `json:"enableBacktrack"`
+			Popups    bool `json:"recoverPopups"`
+		}{defaults.EnableScroll, defaults.EnableBacktrack, defaults.RecoverPopups}
+		if err := json.Unmarshal(raw, &switches); err != nil {
+			a.executionMu.Unlock()
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		graph.EnableScroll, graph.EnableBacktrack, graph.RecoverPopups = switches.Scroll, switches.Backtrack, switches.Popups
+		if graph.VersionCode <= 0 && a.apps != nil {
+			if info, err := a.apps.Info(r.Context(), graph.Package); err == nil && info.VersionCode > 0 {
+				graph.VersionCode = info.VersionCode
+			}
+		}
+		state, err := a.startPlannedExploration(r, graph, plan)
 		a.executionMu.Unlock()
-		fail(w, http.StatusServiceUnavailable, errors.New("exploration engine unavailable"))
+		if err != nil {
+			failHierarchy(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, state)
+		return
 	default:
 		w.Header().Set("Allow", "GET, POST, DELETE")
 		fail(w, 405, errors.New("method not allowed"))

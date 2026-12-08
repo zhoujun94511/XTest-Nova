@@ -18,6 +18,7 @@ import (
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifacts"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/evidence"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 func (m *Manager) writeDraftLocked() error {
@@ -165,7 +166,7 @@ func sha256Hex(content []byte) string {
 
 func (m *Manager) Cases(packageName string) ([]CaseSummary, error) {
 	packageName = strings.TrimSpace(packageName)
-	if packageName != "" && !packagePattern.MatchString(packageName) {
+	if packageName != "" && !sessionpolicy.ValidPackage(packageName) {
 		return nil, errors.New("invalid Android package name")
 	}
 	result := make([]CaseSummary, 0)
@@ -174,7 +175,7 @@ func (m *Manager) Cases(packageName string) ([]CaseSummary, error) {
 		searchRoots = append(searchRoots, filepath.Join(m.root, packageName, "Replay"))
 	} else if packages, readErr := os.ReadDir(m.root); readErr == nil {
 		for _, entry := range packages {
-			if entry.IsDir() && packagePattern.MatchString(entry.Name()) {
+			if entry.IsDir() && sessionpolicy.ValidPackage(entry.Name()) {
 				searchRoots = append(searchRoots, filepath.Join(m.root, entry.Name(), "Replay"))
 			}
 		}
@@ -223,7 +224,7 @@ func (m *Manager) Cases(packageName string) ([]CaseSummary, error) {
 
 func (m *Manager) Drafts(packageName string) ([]DraftSummary, error) {
 	packageName = strings.TrimSpace(packageName)
-	if !packagePattern.MatchString(packageName) {
+	if !sessionpolicy.ValidPackage(packageName) {
 		return nil, errors.New("invalid Android package name")
 	}
 	root := filepath.Join(m.root, packageName, "Replay", ".drafts")
@@ -243,7 +244,8 @@ func (m *Manager) Drafts(packageName string) ([]DraftSummary, error) {
 			return nil
 		}
 		var value Case
-		if json.Unmarshal(content, &value) != nil || value.Validate() != nil || value.Package != packageName {
+		_, err := readRecordingDraft(content, &value)
+		if err != nil || value.Package != packageName {
 			return nil
 		}
 		relative, relativeErr := filepath.Rel(m.root, path)
@@ -300,11 +302,8 @@ func (m *Manager) FinalizeDraft(ctx context.Context, id string) (RecordingState,
 		return m.RecordingState(), err
 	}
 	var value Case
-	if err = json.Unmarshal(content, &value); err != nil {
-		return m.RecordingState(), err
-	}
-	value.Integrity = ""
-	if err = value.Validate(); err != nil {
+	warning, err := readRecordingDraft(content, &value)
+	if err != nil {
 		return m.RecordingState(), err
 	}
 	assets := map[string][]byte{}
@@ -329,11 +328,38 @@ func (m *Manager) FinalizeDraft(ctx context.Context, id string) (RecordingState,
 	m.current = value
 	m.recordGeneration++
 	m.recordIdentity = execution.NewIdentity("recording-recovery", requestID, m.recordGeneration)
-	m.recording = RecordingState{RequestID: requestID, Identity: m.recordIdentity, Package: value.Package, Task: value.Task, Name: value.Name, StartedAt: &value.RecordedAt, EndedAt: &now, Actions: len(value.Actions), DraftPath: filepath.ToSlash(path)}
+	m.recording = RecordingState{RequestID: requestID, Identity: m.recordIdentity, Package: value.Package, Task: value.Task, Name: value.Name, StartedAt: &value.RecordedAt, EndedAt: &now, Actions: len(value.Actions), DraftPath: filepath.ToSlash(path), Error: warning}
 	m.draftPath = path
 	m.recordingAssets = assets
 	m.mu.Unlock()
 	return m.StopRecording(ctx)
+}
+
+// Historical, unsealed drafts could contain a physical contact longer than
+// the recording format supports. Keep the other recorded steps on recovery.
+func readRecordingDraft(content []byte, value *Case) (string, error) {
+	if err := json.Unmarshal(content, value); err != nil {
+		return "", err
+	}
+	value.Integrity = ""
+	valid := value.Actions[:0]
+	var dropped int
+	for _, action := range value.Actions {
+		if action.DurationMillis > maxActionDurationMillis &&
+			(action.Type == "long_press" || action.Type == "swipe" || action.Type == "multi_touch") {
+			dropped++
+			continue
+		}
+		valid = append(valid, action)
+	}
+	value.Actions = valid
+	if err := value.Validate(); err != nil {
+		return "", err
+	}
+	if dropped > 0 {
+		return fmt.Sprintf("%d overlong gesture(s) omitted from recovered draft", dropped), nil
+	}
+	return "", nil
 }
 
 func (m *Manager) DeleteDraft(id string) error {
@@ -342,12 +368,19 @@ func (m *Manager) DeleteDraft(id string) error {
 		return err
 	}
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	activeDraft := m.draftPath != "" && filepath.Clean(m.draftPath) == filepath.Clean(path) && m.current.SchemaVersion != "" && m.recording.Path == ""
-	m.mu.Unlock()
-	if activeDraft {
+	if activeDraft && (m.recording.Running || m.recording.Stopping || m.recording.Finalizing || m.recordFinalizeErr == nil) {
 		return errors.New("active recording draft cannot be deleted")
 	}
-	return os.RemoveAll(filepath.Dir(path))
+	if err := os.RemoveAll(filepath.Dir(path)); err != nil {
+		return err
+	}
+	if activeDraft {
+		m.current, m.recording = Case{}, RecordingState{}
+		m.draftPath, m.recordingAssets, m.recordFinalizeErr = "", nil, nil
+	}
+	return nil
 }
 
 func pruneCases(root, keep string, limit int) error {
@@ -460,7 +493,7 @@ func (m *Manager) LoadCase(id string) (Case, error) {
 func (m *Manager) persistReplay(identity execution.Identity) error {
 	m.mu.Lock()
 	state := m.replay
-	hasAssertions := m.replayHasAssertions
+	passedAssertion := m.replayPassedAssertion
 	var receipts []execution.ActionReceipt
 	if m.replayReceipts != nil {
 		receipts = m.replayReceipts.All()
@@ -483,12 +516,31 @@ func (m *Manager) persistReplay(identity execution.Identity) error {
 		state.Verdict, state.VerdictReason = "failed", "screenshot checkpoint failed"
 	} else if state.StopReason != "completed" || state.Error != "" {
 		state.Verdict, state.VerdictReason = "not_tested", "replay did not complete reliably"
-	} else if hasAssertions && len(receipts) == state.Actions {
+	} else if result := state.IncidentResult; result != nil {
+		switch result.Status {
+		case "same_signature", "other_incident":
+			state.Verdict, state.VerdictReason = "failed", result.Status
+		case "reached_without_observed_incident":
+			state.Verdict, state.VerdictReason = "passed", result.Status
+		default:
+			state.Verdict, state.VerdictReason = "not_tested", result.Status
+		}
+	} else if passedAssertion {
 		state.Verdict, state.VerdictReason = "passed", "all screenshot checkpoints passed with action receipts"
 	} else {
 		state.Verdict, state.VerdictReason = "not_tested", "replay completed without acceptance checkpoints"
 	}
 	paths := []string{filepath.Join(transaction.Staging, "replay.json"), filepath.Join(transaction.Staging, "receipts.json")}
+	if state.PerformancePath != "" {
+		target := filepath.Join(transaction.Staging, "perf.csv")
+		if err := copyReplayCSV(state.PerformancePath, target); err != nil {
+			state.PerformanceError = err.Error()
+			state.PerformancePath = ""
+		} else {
+			state.PerformancePath = filepath.ToSlash(filepath.Join(transaction.Final, "perf.csv"))
+			paths = append(paths, target)
+		}
+	}
 	for index, value := range []any{state, receipts} {
 		if err := writeJSONAtomic(paths[index], value); err != nil {
 			return fmt.Errorf("write replay artifact %s: %w", filepath.Base(paths[index]), err)
@@ -505,6 +557,7 @@ func (m *Manager) persistReplay(identity execution.Identity) error {
 		return fmt.Errorf("prune replay artifacts: %w", err)
 	}
 	m.mu.Lock()
+	m.replay.PerformancePath, m.replay.PerformanceError = state.PerformancePath, state.PerformanceError
 	m.replay.ArtifactDir, m.replay.EvidenceIndexPath, m.replay.Verdict, m.replay.VerdictReason = state.ArtifactDir, state.EvidenceIndexPath, state.Verdict, state.VerdictReason
 	m.mu.Unlock()
 	return nil

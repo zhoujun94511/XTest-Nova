@@ -88,4 +88,7 @@ foreach($component in @($bundle.components)){
     if(-not(Test-Path -LiteralPath $path)-or(Get-Item -LiteralPath $path).Length-ne$component.size-or(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash-ne$component.sha256){throw "Checked-in runtime bundle metadata is stale: $($component.file)"}
 }
 $global:LASTEXITCODE=0
+& (Join-Path $PSScriptRoot 'test-runtime-delivery.ps1')
+& (Join-Path $PSScriptRoot 'test-exploration-release.ps1')
+& (Join-Path $PSScriptRoot 'test-exploration-start.ps1')
 Write-Host 'Build and release script tests passed'

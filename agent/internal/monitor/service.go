@@ -27,6 +27,8 @@ type Service struct {
 	listenerErr error
 	connections map[net.Conn]struct{}
 	external    bool
+	runCtx      context.Context
+	runCancel   context.CancelFunc
 }
 
 func New(collector Collector, address string) *Service {
@@ -48,6 +50,7 @@ func (s *Service) Start() error {
 	if err != nil {
 		return err
 	}
+	s.runCtx, s.runCancel = context.WithCancel(context.Background())
 	s.listener = listener
 	s.external = false
 	s.listenerErr = nil
@@ -57,10 +60,16 @@ func (s *Service) Start() error {
 func (s *Service) Close() error {
 	s.mu.Lock()
 	listener := s.listener
+	cancel := s.runCancel
 	s.listener = nil
+	s.runCtx = nil
+	s.runCancel = nil
 	s.external = false
 	s.listenerErr = nil
 	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	var listenerErr error
 	if listener != nil {
 		listenerErr = listener.Close()
@@ -144,6 +153,16 @@ func packageName(payload string) string {
 	}
 	return value
 }
+func (s *Service) lifecycleContext() context.Context {
+	s.mu.Lock()
+	ctx := s.runCtx
+	s.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 func (s *Service) serve(connection net.Conn) {
 	defer func() {
 		s.mu.Lock()
@@ -160,22 +179,30 @@ func (s *Service) serve(connection net.Conn) {
 			continue
 		}
 		if strings.EqualFold(payload, "ping") {
-			_ = encoder.Encode(map[string]any{"success": true, "service": "xtest-nova-monitor", "version": ServiceVersion})
+			if err := encoder.Encode(map[string]any{"success": true, "service": "xtest-nova-monitor", "version": ServiceVersion}); err != nil {
+				return
+			}
 			continue
 		}
 		pkg := packageName(payload)
 		if pkg == "" {
-			_ = encoder.Encode(map[string]any{"error": "packageName is required"})
+			if err := encoder.Encode(map[string]any{"error": "packageName is required"}); err != nil {
+				return
+			}
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(s.lifecycleContext(), 15*time.Second)
 		performance, err := s.collector.Performance(ctx, pkg)
 		cancel()
 		if err != nil {
-			_ = encoder.Encode(map[string]any{"error": err.Error(), "packageName": pkg})
+			if encErr := encoder.Encode(map[string]any{"error": err.Error(), "packageName": pkg}); encErr != nil {
+				return
+			}
 			continue
 		}
-		_ = encoder.Encode(performance)
+		if err := encoder.Encode(performance); err != nil {
+			return
+		}
 	}
 }
 func (s *Service) ServeWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -229,7 +256,10 @@ func (s *Service) ServeWebSocket(w http.ResponseWriter, r *http.Request) {
 	scanner := bufio.NewScanner(connection)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	for scanner.Scan() {
-		if err = ws.Write(ctx, websocket.MessageText, append([]byte(nil), scanner.Bytes()...)); err != nil {
+		writeCtx, done := context.WithTimeout(ctx, 10*time.Second)
+		err = ws.Write(writeCtx, websocket.MessageText, append([]byte(nil), scanner.Bytes()...))
+		done()
+		if err != nil {
 			return
 		}
 	}

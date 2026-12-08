@@ -3,6 +3,9 @@ package apps
 import (
 	"context"
 	"fmt"
+	"os"
+	posixpath "path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -123,8 +126,9 @@ func (s *Service) Info(ctx context.Context, name string) (Package, error) {
 	if err != nil {
 		return Package{}, err
 	}
-	path := strings.TrimPrefix(strings.Split(strings.TrimSpace(pathOut), "\n")[0], "package:")
-	if path == pathOut || path == "" {
+	firstLine := strings.Split(strings.TrimSpace(pathOut), "\n")[0]
+	path, ok := strings.CutPrefix(strings.TrimSpace(firstLine), "package:")
+	if !ok || path == "" {
 		return Package{}, fmt.Errorf("package %q not found", name)
 	}
 	dump, _ := s.run(ctx, "dumpsys", "package", name)
@@ -221,13 +225,33 @@ func (s *Service) Uninstall(ctx context.Context, name string, keepData bool) (st
 	return s.run(ctx, "pm", args...)
 }
 func (s *Service) Install(ctx context.Context, path string, replace bool) (string, error) {
-	if !strings.HasPrefix(path, "/data/local/tmp/") {
+	cleaned := posixpath.Clean(strings.TrimSpace(path))
+	if !strings.HasPrefix(cleaned, "/data/local/tmp/") || cleaned == "/data/local/tmp" || strings.Contains(path, "..") {
 		return "", fmt.Errorf("APK must be staged under /data/local/tmp")
+	}
+	if info, err := os.Lstat(cleaned); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, evalErr := filepath.EvalSymlinks(cleaned)
+			if evalErr != nil {
+				return "", fmt.Errorf("APK symlink cannot be resolved: %w", evalErr)
+			}
+			base, baseErr := filepath.EvalSymlinks("/data/local/tmp")
+			if baseErr != nil {
+				base = "/data/local/tmp"
+			}
+			rel, relErr := filepath.Rel(base, resolved)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return "", fmt.Errorf("APK symlink escapes /data/local/tmp")
+			}
+			cleaned = resolved
+		} else if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("APK path must be a regular file")
+		}
 	}
 	args := []string{"install"}
 	if replace {
 		args = append(args, "-r")
 	}
-	args = append(args, path)
+	args = append(args, cleaned)
 	return s.run(ctx, "pm", args...)
 }

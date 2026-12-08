@@ -386,6 +386,9 @@ func (f *fakeExecutor) Run(_ context.Context, name string, args ...string) (stri
 	if name == "wm" {
 		return "Physical size: 1080x2400", nil
 	}
+	if name == "dumpsys" && len(args) == 1 && args[0] == "input" {
+		return "SurfaceOrientation: 0", nil
+	}
 	return "", nil
 }
 func (*fakeExecutor) RunBytes(context.Context, string, ...string) ([]byte, error) { return nil, nil }
@@ -490,9 +493,9 @@ func TestRecordingCapturesSemanticTargetAndRelocatesIt(t *testing.T) {
 		t.Fatalf("action=%#v", action)
 	}
 	movedHierarchy := `<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node resource-id="com.example.app:id/open" text="打开" class="android.widget.Button" bounds="[600,1200][1000,1800]"/></node></hierarchy>`
-	point, found := relocateTarget(movedHierarchy, *action.Target, 1080, 2400)
-	if !found || point.X < .7 || point.Y < .6 {
-		t.Fatalf("point=%#v found=%t", point, found)
+	bounds, found := relocateTarget(movedHierarchy, "com.example.app", *action.Target, 1080, 2400)
+	if found != targetLocated || !action.relocate(bounds) || action.Start.X < .7 || action.Start.Y < .6 {
+		t.Fatalf("point=%#v match=%v", action.Start, found)
 	}
 	if _, err := manager.StopRecording(context.Background()); err != nil {
 		t.Fatal(err)
@@ -662,6 +665,18 @@ func TestRecordingPersistenceFailureExplicitlyReleasesOwnership(t *testing.T) {
 	}
 	if state.Finalizing || !strings.Contains(state.Error, "forced persistence failure") {
 		t.Fatalf("state=%#v error=%v", state, err)
+	}
+	drafts, err := manager.Drafts(started.Package)
+	if err != nil || len(drafts) != 1 {
+		t.Fatalf("drafts=%v err=%v", drafts, err)
+	}
+	if err := manager.DeleteDraft(drafts[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	next := mustStartRecording(t, manager, RecordingConfig{Package: started.Package, Name: "after-discard"})
+	manager.persistRecordingHook = nil
+	if _, err = manager.StopRecordingOwned(context.Background(), next.Identity.SessionID, next.Identity.OwnerToken); err != nil {
+		t.Fatal(err)
 	}
 	if _, err = coordinator.Acquire("other", "other"); err != nil {
 		t.Fatalf("explicit persistence failure retained ownership: %v", err)
@@ -845,7 +860,7 @@ func TestReplayUsesCurrentDisplayAndDeterministicCoordinates(t *testing.T) {
 	for i, command := range executor.commands {
 		joined[i] = strings.Join(command, " ")
 	}
-	if len(joined) != 2 || joined[1] != "input tap 539 599" {
+	if strings.Join(joined, "\n") != "wm size\ndumpsys input\nwm size\ndumpsys input\ninput tap 539 599" {
 		t.Fatalf("commands=%#v", joined)
 	}
 }
@@ -866,6 +881,46 @@ func TestPermissionAllowPointIgnoresDontAllow(t *testing.T) {
 	}
 	if matchesPermissionAllow(hierarchyTargetNode{Text: "Don't allow", ResourceID: "permission_deny_button"}) {
 		t.Fatal("deny control must not match allow")
+	}
+}
+
+func TestPermissionAllowPointSupportsMultiLocaleLexicon(t *testing.T) {
+	allowCases := []struct {
+		locale string
+		allow  string
+		deny   string
+	}{
+		{"ja", "アプリの使用時のみ", "許可しない"},
+		{"ko", "앱 사용 중에만 허용", "허용 안 함"},
+		{"fr", "Autoriser", "Ne pas autoriser"},
+		{"de", "Bei Nutzung der App", "Nicht zulassen"},
+		{"es", "Mientras la app está en uso", "No permitir"},
+		{"ru", "Разрешить", "Запретить"},
+		{"ar", "سماح", "عدم السماح"},
+	}
+	for _, tc := range allowCases {
+		doc := `<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">` +
+			`<node class="android.widget.Button" text="` + tc.deny + `" bounds="[100,1200][500,1340]"/>` +
+			`<node class="android.widget.Button" text="` + tc.allow + `" bounds="[520,1200][980,1340]"/>` +
+			`</node></hierarchy>`
+		point, ok := permissionAllowPoint(doc, 1080, 2400)
+		if !ok || point.X < .6 {
+			t.Fatalf("locale %s failed to pick allow=%q over deny=%q: point=%#v ok=%t", tc.locale, tc.allow, tc.deny, point, ok)
+		}
+		if matchesPermissionAllow(hierarchyTargetNode{Text: tc.deny}) {
+			t.Fatalf("locale %s deny label %q must not match allow", tc.locale, tc.deny)
+		}
+	}
+}
+
+func TestPermissionAllowPointSkipsNonClickableDialogTitle(t *testing.T) {
+	doc := `<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">` +
+		`<node class="android.widget.TextView" text="Allow camera?" clickable="false" bounds="[300,800][780,880]"/>` +
+		`<node class="android.widget.Button" text="While using the app" clickable="true" bounds="[80,1400][1000,1580]"/>` +
+		`</node></hierarchy>`
+	point, ok := permissionAllowPoint(doc, 1080, 2400)
+	if !ok || point.Y < .55 {
+		t.Fatalf("must tap clickable button instead of smaller dialog title: point=%#v ok=%t", point, ok)
 	}
 }
 

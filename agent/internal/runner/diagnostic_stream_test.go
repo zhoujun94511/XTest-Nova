@@ -1,11 +1,81 @@
 package runner
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestScopedLogRetentionAndSignals(t *testing.T) {
+	writer := newScopedLogWriter("com.example.app", []int{222})
+	writer.incidents = newLiveIncidentCapture("com.example.app", time.Unix(100, 0), "", nil, []int{222})
+	lines := []string{
+		`101.001 222 223 I App: {"accessToken":"secret-one","distinct_id":123456,"msg":"{\"distinctId\":\"secret-two\"}"}`,
+		`101.002 222 223 I App: distinct-id='secret three' accessToken=secret-four statusCode=3`,
+		`101.003 222 223 E App: HTTP 403 private-url`,
+		`101.004 222 223 E App: HTTP 403 private-url`,
+		`103.001 222 223 E App: HTTP/2 403 private-url`,
+		`103.002 222 223 I App: <-- 200 private-url`,
+		`103.003 909 910 E App: HTTP 500 foreign`,
+	}
+	_, _ = writer.Write([]byte(strings.Join(lines, "\n") + "\n"))
+	value, _ := writer.snapshot()
+	if strings.Contains(value, "secret") || strings.Contains(value, "123456") || strings.Contains(value, "foreign") || strings.Count(value, "[REDACTED]") != 5 {
+		t.Fatalf("retained unmasked or changed unrelated content: %s", value)
+	}
+	signals := (&IncidentLog{writer: writer}).AppLogSignals()
+	if len(signals.Groups) != 2 || signals.Groups[0].Kind != "http_response" || signals.Groups[0].Lines != 3 || signals.Groups[0].SecondWindows != 2 || len(signals.HTTP2xxMillis) != 1 {
+		t.Fatalf("unexpected signal aggregation: %+v", signals)
+	}
+	payload, _ := json.Marshal(signals)
+	if strings.Contains(string(payload), "private-url") {
+		t.Fatal("URL in summary")
+	}
+}
+
+func TestApplicationTransportAndBodyStatus(t *testing.T) {
+	var c appLogCollector
+	at := time.Unix(101, 0)
+	c.observe(11, `response: /test, code=200, body={"message":"http 403 forbidden"}`, at)
+	c.observe(11, "responseCode: 200", at.Add(time.Second))
+	if len(c.responses) != 1 || c.responses[0] != at.UnixMilli() || c.groups[signalKey{"http_response", "403", 11}] == nil {
+		t.Fatalf("transport or reported error lost: %+v", c)
+	}
+}
+
+func TestRetainedDiagnosticContextMasksSecretsBeforeTruncation(t *testing.T) {
+	nested, _ := json.Marshal(map[string]any{"distinctId": 123456789, "accessToken": "secret\\suffix\"more"})
+	body, _ := json.Marshal(map[string]string{"msg": string(nested)})
+	capture := diagnosticCapture{
+		LastANR:   "ANR in example.target\n" + string(body) + "\nauthorization: Basic c2VjcmV0\ndistinct_id=\"secret-at-cut" + strings.Repeat("z", 5000),
+		Processes: filterPackageLines("Process example.target refreshToken=secret-process", "example.target"),
+	}
+	data := analyzeDiagnostics(capture, "example.target", time.Unix(100, 0)).Diagnostics
+	for _, sensitive := range []string{"123456789", "secret", "suffix", "c2VjcmV0"} {
+		if strings.Contains(data, sensitive) {
+			t.Fatalf("unmasked value in retained metadata (%q)", sensitive)
+		}
+	}
+	if strings.Count(data, "[REDACTED]") != 5 {
+		t.Fatalf("wrong mask count: %d", strings.Count(data, "[REDACTED]"))
+	}
+	if twice := redactDiagnosticLine(redactDiagnosticLine("token=value")); twice != "token=[REDACTED]" {
+		t.Fatalf("repeat redaction changed value: %q", twice)
+	}
+}
+
+func TestSignalWindowsIncludeOutOfOrderSeconds(t *testing.T) {
+	var collector appLogCollector
+	for _, s := range []int64{103, 101, 103, 102, 101} {
+		collector.observe(42, "HTTP/2 403", time.Unix(s, 0))
+	}
+	g := collector.groups[signalKey{"http_response", "403", 42}]
+	if g == nil || g.Lines != 5 || g.SecondWindows != 3 || g.FirstAt.Unix() != 101 || g.LastAt.Unix() != 103 {
+		t.Fatalf("out-of-order window counts: %+v", g)
+	}
+}
 
 func TestScopedLogWriterFiltersBeforeBoundingAndLearnsTargetPID(t *testing.T) {
 	writer := newScopedLogWriter("com.example.app", []int{222})
@@ -48,6 +118,22 @@ func TestBoundedLineLogPreservesHeadAndLatestTail(t *testing.T) {
 	}
 	if len(value) > diagnosticLogHeadBytes+diagnosticLogTailBytes+8192 {
 		t.Fatalf("bounded log exceeded its envelope: %d", len(value))
+	}
+}
+
+func TestDiagnosticWindowReportsRequestedAndRetainedBounds(t *testing.T) {
+	started := time.Unix(1_789_000_000, 0).UTC()
+	ended := started.Add(10 * time.Minute)
+	log := strings.Join([]string{
+		epochLine(started.Add(time.Second), 100, 200, "I", "App", "first"),
+		epochLine(ended.Add(-time.Second), 100, 200, "I", "App", "last"),
+	}, "\n")
+	window := diagnosticWindow(log, started, ended, true)
+	if window.RequestedStartAt == "" || window.RequestedEndAt == "" || window.RetainedStartAt == "" || window.RetainedEndAt == "" || window.Retention != "head-tail" || !window.Truncated {
+		t.Fatalf("incomplete diagnostic window: %+v", window)
+	}
+	if window.RetainedStartAt != started.Add(time.Second).Format(time.RFC3339Nano) || window.RetainedEndAt != ended.Add(-time.Second).Format(time.RFC3339Nano) {
+		t.Fatalf("wrong retained bounds: %+v", window)
 	}
 }
 

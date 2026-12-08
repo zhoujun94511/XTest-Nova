@@ -1,0 +1,50 @@
+{
+    "schemaVersion":  "xtest-nova-runtime-bundle/v1",
+    "components":  [
+                       {
+                           "name":  "runner",
+                           "file":  "xtest-nova-runner.jar",
+                           "kind":  "jar",
+                           "package":  "",
+                           "target":  "/data/local/tmp/xtest-nova-runner.jar",
+                           "size":  156696,
+                           "sha256":  "40C83C3EB7211429DF5D979146C22AB39F6F834EFE856C2E208E83144F1C0C98"
+                       },
+                       {
+                           "name":  "companion",
+                           "file":  "xtest-nova-companion.apk",
+                           "kind":  "apk",
+                           "package":  "com.openatx.xtest.popup",
+                           "target":  "/data/local/tmp/xtest-nova-companion.apk",
+                           "size":  57754,
+                           "sha256":  "6B34CF3F3914951BA9BD470DEC4976A460810C5B339EF371B0652F3E77AC6D6B",
+                           "versionCode":  30730,
+                           "versionName":  "3.7.30-overlay-guide",
+                           "certificateSha256":  "E49A7C6FB2EE0DBC4E6D3B6790D9DCF981D80F6B76628EB84755E7E1DA3A46DA"
+                       },
+                       {
+                           "name":  "uiautomatorHost",
+                           "file":  "xtest-nova-uiautomator-host.apk",
+                           "kind":  "apk",
+                           "package":  "com.openatx.xtest.nova.uiautomator",
+                           "target":  "/data/local/tmp/xtest-nova-uiautomator-host.apk",
+                           "size":  8783,
+                           "sha256":  "561A4C873893903965E116188478720BA7A5DAA5B73D30CF3CACF2F666985D83",
+                           "versionCode":  7,
+                           "versionName":  "0.2.5-review-fix",
+                           "certificateSha256":  "E49A7C6FB2EE0DBC4E6D3B6790D9DCF981D80F6B76628EB84755E7E1DA3A46DA"
+                       },
+                       {
+                           "name":  "uiautomatorTest",
+                           "file":  "xtest-nova-uiautomator-test-arm64.apk",
+                           "kind":  "apk",
+                           "package":  "com.openatx.xtest.nova.uiautomator.test",
+                           "target":  "/data/local/tmp/xtest-nova-uiautomator-test.apk",
+                           "size":  18601013,
+                           "sha256":  "9A766FF00AF2A638489370F29E4FEE80A84F9B2BB9F3D2AE7756AE4C760AE1FF",
+                           "versionCode":  12,
+                           "versionName":  "0.2.10",
+                           "certificateSha256":  "E49A7C6FB2EE0DBC4E6D3B6790D9DCF981D80F6B76628EB84755E7E1DA3A46DA"
+                       }
+                   ]
+}

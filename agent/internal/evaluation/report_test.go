@@ -1,6 +1,7 @@
 package evaluation
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
@@ -8,10 +9,79 @@ import (
 	"github.com/zhoujun94511/xtest-nova/agent/internal/exploration"
 )
 
+func TestArchivedRecoveryEvidenceInEvaluation(t *testing.T) {
+	const fixture = `{"relaunches":[{"reason":"off_target","activity":"other/.Home","status":"observed","newSemanticEdges":2,"maxNoActionMillis":13000}],"recoveryActions":[{"reason":"off_target","branch":"home_resume","status":"executed","activity":"other/.Home"}]}`
+	var state exploration.State
+	if err := json.Unmarshal([]byte(fixture), &state); err != nil {
+		t.Fatal(err)
+	}
+	report := FromNova("scenario", "test", state, exploration.Graph{}, nil)
+	if len(report.Relaunches) != 1 || report.Relaunches[0].NewSemanticEdges != 2 || report.Relaunches[0].MaxNoActionMillis != 13000 ||
+		len(report.RecoveryActions) != 1 || report.RecoveryActions[0].Reason != "off_target" || report.RecoveryActions[0].Activity != "other/.Home" {
+		t.Fatalf("%+v", report)
+	}
+	old := FromNova("scenario", "old", exploration.State{}, exploration.Graph{}, nil)
+	if old.Relaunches != nil || old.RecoveryActions != nil {
+		t.Fatal("fabricated legacy evidence")
+	}
+}
+
 func TestParseNexusLogKeepsCoverageAndDiscoverySemanticsSeparate(t *testing.T) {
 	report := ParseNexusLog("random hit motion 1\nscroll activity=A\nactivity coverage exact=29.411764% covered=5/17\nscene states discovered=59 (discovery count, not a denominator-based percentage)\n// Monkey finished", NexusOptions{Scenario: "historical", Package: "com.example"})
 	if !report.Completed || report.Metrics.ActivityCovered == nil || *report.Metrics.ActivityCovered != 5 || report.Metrics.ActivityTotal == nil || *report.Metrics.ActivityTotal != 17 || report.Metrics.StatesDiscovered == nil || *report.Metrics.StatesDiscovered != 59 {
 		t.Fatalf("report = %#v", report)
+	}
+}
+
+func TestGoExplorationCompletionRequiresNaturalEnd(t *testing.T) {
+	start := time.Unix(100, 0)
+	end := start.Add(time.Minute)
+	base := RunReport{Engine: "nova", Completed: true, StopReason: "duration_elapsed"}
+	for _, reason := range []string{"duration_elapsed", "frontier_exhausted", "dependency_blocked", "stopped", "screen_off", "low_battery", ""} {
+		state := exploration.State{StartedAt: &start, EndedAt: &end, StopReason: reason}
+		report := FromNova("", "", state, exploration.Graph{}, nil)
+		wantComplete := reason == "duration_elapsed" || reason == "frontier_exhausted"
+		if report.Completed != wantComplete {
+			t.Fatalf("reason %q completed=%t", reason, report.Completed)
+		}
+		report.Completed = true // an archived report generated before the completion fix
+		if NormalizeForGolden(report).Completed != wantComplete {
+			t.Fatalf("archived reason %q normalized incorrectly", reason)
+		}
+		if got := Compare(base, report, 0); (got.Verdict == "pass") != wantComplete {
+			t.Fatalf("reason %q comparison=%s", reason, got.Verdict)
+		}
+		if !wantComplete && Compare(report, base, 0).Verdict != "blocked" {
+			t.Fatalf("interrupted baseline %q allowed comparison", reason)
+		}
+	}
+}
+
+func TestRunnerCompletionSurvivesComparisonAndGolden(t *testing.T) {
+	for _, quality := range []*RunnerMetrics{nil, {}} {
+		r := RunReport{Engine: "nova", RunnerQuality: quality, Completed: true, StopReason: "completed"}
+		if !NormalizeForGolden(r).Completed || Compare(r, r, 0).Verdict != "pass" {
+			t.Fatalf("successful Runner report rejected: %+v", r)
+		}
+		r.StopReason = "stopped"
+		if NormalizeForGolden(r).Completed || Compare(r, r, 0).Verdict != "blocked" {
+			t.Fatal("stopped Runner report passed")
+		}
+		r.Crashed, r.StopReason = true, "completed"
+		if NormalizeForGolden(r).Completed || Compare(r, r, 0).Verdict != "fail" {
+			t.Fatal("crashed Runner report passed")
+		}
+	}
+}
+
+func TestDependencyReportIncludesUnusedBudgetAndPartialOutcome(t *testing.T) {
+	start := time.Unix(100, 0)
+	end := start.Add(20 * time.Second)
+	state := exploration.State{StartedAt: &start, EndedAt: &end, StopReason: "dependency_blocked",
+		LastDependency: &exploration.DependencyEvent{Outcome: "dependency_blocked", RemainingMillis: 40000, RetryCount: 2, EscapeStep: 3}}
+	report := FromNova("blocked-dependency", "", state, exploration.Graph{}, nil)
+	if report.Completed || report.Crashed || report.Error != "" || report.LastDependency == nil || report.LastDependency.RemainingMillis != 40000 {
+		t.Fatalf("dependency report = %+v", report)
 	}
 }
 
@@ -46,7 +116,8 @@ func TestCompareRejectsMismatchedRunIdentity(t *testing.T) {
 
 func TestCompareMarksCoverageRegressionForReview(t *testing.T) {
 	baseCoverage, candidateCoverage := 30.0, 25.0
-	result := Compare(RunReport{Metrics: Metrics{ActivityCoverage: &baseCoverage}}, RunReport{Completed: true, Metrics: Metrics{ActivityCoverage: &candidateCoverage}}, 1)
+	duration := int64(60000)
+	result := Compare(RunReport{DurationMillis: &duration, Metrics: Metrics{ActivityCoverage: &baseCoverage, ActivityTotal: intPtr(20)}}, RunReport{DurationMillis: &duration, Completed: true, Metrics: Metrics{ActivityCoverage: &candidateCoverage, ActivityTotal: intPtr(20)}}, 1)
 	if result.Verdict != "needs-review" {
 		t.Fatalf("comparison = %#v", result)
 	}

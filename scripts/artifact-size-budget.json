@@ -11,13 +11,13 @@
       "name": "agent-arm64",
       "path": "dist/xtest-nova-agent-arm64",
       "baselineBytes": 13152456,
-      "maximumBytes": 15728640
+      "maximumBytes": 39845888
     },
     {
       "name": "agent-armv7",
       "path": "dist/xtest-nova-agent-armv7",
       "baselineBytes": 13409375,
-      "maximumBytes": 15728640
+      "maximumBytes": 39845888
     },
     {
       "name": "companion",
@@ -29,11 +29,13 @@
   "runtimeBundle": {
     "path": "agent/internal/runtimebundle/assets",
     "allowedFiles": [
-      "manifest.json",
+      "manifest-arm64.json",
+      "manifest-armv7.json",
       "xtest-nova-runner.jar",
       "xtest-nova-companion.apk",
       "xtest-nova-uiautomator-host.apk",
-      "xtest-nova-uiautomator-test.apk"
+      "xtest-nova-uiautomator-test-arm64.apk",
+      "xtest-nova-uiautomator-test-armv7.apk"
     ]
   }
 }

@@ -62,7 +62,7 @@ foreach($deviceSerial in $Serial){
         if(Get-AgentPid $deviceSerial){throw 'An existing xtest-nova-agent process is active; refusing to replace it'}
         Assert-ValidationRemotePathsAbsent $deviceSerial @('/data/local/tmp/xtest-nova-agent','/data/local/tmp/xtest-nova-agent.log','/data/local/tmp/xtest-nova-runner.jar')
         Assert-ValidationRuntimeAbsent $deviceSerial
-$artifact=if($result.abi -match 'arm64'){"$repoRoot\dist\xtest-nova-agent-arm64"}else{"$repoRoot\dist\xtest-nova-agent-armv7"}
+        $artifact=Get-XTestValidationAgentPath $repoRoot $result.abi
         if(-not(Test-Path -LiteralPath $artifact)){throw "Missing artifact: $artifact"}
         Invoke-Adb $deviceSerial @('push',$artifact,'/data/local/tmp/xtest-nova-agent')|Out-Null
         Invoke-Adb $deviceSerial @('shell','chmod','755','/data/local/tmp/xtest-nova-agent')|Out-Null

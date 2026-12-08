@@ -37,30 +37,32 @@ const (
 )
 
 type Invocation struct {
-	Kind               Kind
-	Daemon             bool
-	Stop               bool
-	JSON               bool
-	PopupAction        string
-	MonkeyAction       string
-	Action             string
-	PackageName        string
-	DurationSeconds    int
-	Name               string
-	Task               string
-	Execute            bool
-	ThrottleMillis     int
-	RenderFallbackMode string
-	Engine             string
-	LowBatteryExit     bool
-	MinBattery         int
-	ActivityMode       string
-	Activities         []string
-	ControlBlacklist   []string
-	TargetCases        []TargetCase
-	TargetPath         string
-	DestPath           string
-	ServerArgs         []string
+	Kind                Kind
+	Daemon              bool
+	Stop                bool
+	JSON                bool
+	PopupAction         string
+	MonkeyAction        string
+	Action              string
+	PackageName         string
+	DurationSeconds     int
+	RequireFullDuration bool
+	Name                string
+	Task                string
+	Execute             bool
+	ThrottleMillis      int
+	RenderFallbackMode  string
+	Engine              string
+	LowBatteryExit      bool
+	MinBattery          int
+	ActivityMode        string
+	Activities          []string
+	ControlBlacklist    []string
+	PickerFixtureSHA256 string
+	TargetCases         []TargetCase
+	TargetPath          string
+	DestPath            string
+	ServerArgs          []string
 }
 
 type TargetCase struct {

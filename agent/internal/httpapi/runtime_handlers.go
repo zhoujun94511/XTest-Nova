@@ -59,6 +59,17 @@ type runnerActivityProvider interface {
 	Activity() runner.ActivityState
 }
 
+func (a *API) runnerActivity() runner.ActivityState {
+	if a.runner == nil {
+		return runner.ActivityState{}
+	}
+	if provider, ok := a.runner.(runnerActivityProvider); ok {
+		return provider.Activity()
+	}
+	state := a.runner.State()
+	return runner.ActivityState{Running: state.Running, Finalizing: state.Finalizing, Error: state.Error}
+}
+
 func (a *API) registerRuntimeRoutes(m *http.ServeMux) {
 	m.HandleFunc("GET /v1/diagnostics/runtime", a.runtimeDiagnostics)
 	m.HandleFunc("GET /v1/sessions/current", a.sessionActivities)

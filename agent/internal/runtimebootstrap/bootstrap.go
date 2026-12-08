@@ -94,9 +94,9 @@ func (m *Manager) Ensure(ctx context.Context) (State, error) {
 	}
 	installed, installActions, installErr := m.ensurePackages(ctx, components, targets)
 	if installErr != nil {
-		m.rollbackPackages(ctx, installed)
+		rollbackErr := m.rollbackPackages(ctx, installed)
 		m.rollbackFiles(files)
-		return m.fail(installErr)
+		return m.fail(errors.Join(installErr, rollbackErr))
 	}
 	for index, component := range components {
 		if component.Kind == "apk" {
@@ -105,9 +105,9 @@ func (m *Manager) Ensure(ctx context.Context) (State, error) {
 		results[index].Ready = true
 	}
 	if permissionErr := overlaypermission.Grant(ctx, m.executor); permissionErr != nil {
-		m.rollbackPackages(ctx, installed)
+		rollbackErr := m.rollbackPackages(ctx, installed)
 		m.rollbackFiles(files)
-		return m.fail(fmt.Errorf("grant Companion overlay permission: %w", permissionErr))
+		return m.fail(errors.Join(fmt.Errorf("grant Companion overlay permission: %w", permissionErr), rollbackErr))
 	}
 	commitPackages(installed)
 	commitFiles(files)
@@ -231,12 +231,15 @@ func (m *Manager) ensurePackages(ctx context.Context, components []runtimebundle
 		if component.Kind != "apk" {
 			continue
 		}
-		_, installed, matches := m.packageMatch(ctx, component)
+		installedPath, matches, err := m.packageMatch(ctx, component)
+		if err != nil {
+			return nil, actions, err
+		}
 		if matches {
 			actions[index] = "installed-reused"
 			continue
 		}
-		plans = append(plans, packageInstallPlan{index: index, component: component, target: targets[component.Name], installed: installed})
+		plans = append(plans, packageInstallPlan{index: index, component: component, target: targets[component.Name], installed: installedPath != ""})
 	}
 	if len(plans) == 0 {
 		return nil, actions, nil
@@ -291,21 +294,25 @@ func (m *Manager) installPackagesAtomic(ctx context.Context, parent int, plans [
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = m.executor.Run(context.Background(), "pm", "install-abandon", strconv.Itoa(parent))
+			m.abandonInstallSession(parent)
 		}
 	}()
 	changes := make([]packageChange, 0, len(plans))
 	for _, plan := range plans {
-		change := packageChange{pkg: plan.component.Package, backup: plan.target + ".installed.previous", changed: true, existed: plan.installed}
+		change := packageChange{pkg: plan.component.Package, changed: true, existed: plan.installed}
 		if plan.installed {
-			installedPath, ok := m.packagePath(ctx, plan.component.Package)
-			if !ok {
+			installedPath, err := m.packagePath(ctx, plan.component.Package)
+			if err != nil || installedPath == "" {
 				m.discardPackageBackups(ctx, changes)
-				return nil, false, errors.New("installed package disappeared during atomic preparation")
+				if err != nil {
+					return nil, false, err
+				}
+				return nil, false, fmt.Errorf("installed package %s disappeared during preparation", plan.component.Package)
 			}
-			if output, err := m.executor.Run(ctx, "cp", "-f", installedPath, change.backup); err != nil {
+			change.backup, err = m.backupPackage(ctx, installedPath, plan.target)
+			if err != nil {
 				m.discardPackageBackups(ctx, changes)
-				return nil, false, commandError("backup "+plan.component.Name, output, err)
+				return nil, false, err
 			}
 		}
 		changes = append(changes, change)
@@ -333,8 +340,11 @@ func (m *Manager) installPackagesAtomic(ctx context.Context, parent int, plans [
 	}
 	committed = true
 	for _, plan := range plans {
-		installedPath, ok := m.packagePath(ctx, plan.component.Package)
-		if !ok {
+		installedPath, err := m.packagePath(ctx, plan.component.Package)
+		if err != nil {
+			return changes, true, err
+		}
+		if installedPath == "" {
 			return changes, true, fmt.Errorf("package missing after atomic install: %s", plan.component.Package)
 		}
 		digest, digestErr := m.remoteDigest(ctx, installedPath)
@@ -346,13 +356,15 @@ func (m *Manager) installPackagesAtomic(ctx context.Context, parent int, plans [
 }
 
 func (m *Manager) abandonInstallSession(session int) {
-	_, _ = m.executor.Run(context.Background(), "pm", "install-abandon", strconv.Itoa(session))
+	abandonCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	_, _ = m.executor.Run(abandonCtx, "pm", "install-abandon", strconv.Itoa(session))
 }
 
-func (m *Manager) discardPackageBackups(ctx context.Context, changes []packageChange) {
+func (m *Manager) discardPackageBackups(_ context.Context, changes []packageChange) {
 	for _, change := range changes {
-		if change.existed {
-			_, _ = m.executor.Run(ctx, "rm", "-f", change.backup)
+		if change.existed && change.backup != "" {
+			_ = os.Remove(change.backup)
 		}
 	}
 }
@@ -366,22 +378,29 @@ func commandError(operation, output string, err error) error {
 }
 
 func (m *Manager) ensurePackage(ctx context.Context, component runtimebundle.Component, target string) (*packageChange, string, error) {
-	installedPath, installed, matches := m.packageMatch(ctx, component)
+	installedPath, matches, err := m.packageMatch(ctx, component)
+	if err != nil {
+		return nil, "", err
+	}
 	if matches {
 		return nil, "installed-reused", nil
 	}
-	change := packageChange{pkg: component.Package, backup: target + ".installed.previous", changed: true, existed: installed}
-	if installed {
-		if output, err := m.executor.Run(ctx, "cp", "-f", installedPath, change.backup); err != nil {
-			return nil, "", fmt.Errorf("backup installed APK: %s: %w", strings.TrimSpace(output), err)
+	change := packageChange{pkg: component.Package, changed: true, existed: installedPath != ""}
+	if change.existed {
+		change.backup, err = m.backupPackage(ctx, installedPath, target)
+		if err != nil {
+			return nil, "", err
 		}
 	}
 	output, err := m.executor.Run(ctx, "pm", "install", "-r", target)
-	if err != nil {
-		return &change, "", fmt.Errorf("pm install: %s: %w", strings.TrimSpace(output), err)
+	if err != nil || strings.TrimSpace(output) != "Success" {
+		return &change, "", commandError("pm install", output, err)
 	}
-	installedPath, installed = m.packagePath(ctx, component.Package)
-	if !installed {
+	installedPath, err = m.packagePath(ctx, component.Package)
+	if err != nil {
+		return &change, "", err
+	}
+	if installedPath == "" {
 		return &change, "", errors.New("package missing after install")
 	}
 	digest, err := m.remoteDigest(ctx, installedPath)
@@ -391,14 +410,16 @@ func (m *Manager) ensurePackage(ctx context.Context, component runtimebundle.Com
 	return &change, "installed", nil
 }
 
-func (m *Manager) packageMatch(ctx context.Context, component runtimebundle.Component) (string, bool, bool) {
+func (m *Manager) packageMatch(ctx context.Context, component runtimebundle.Component) (string, bool, error) {
 	var lastPath string
-	var installed bool
+	var err error
 	for attempt := 0; attempt < packageMatchAttempts; attempt++ {
-		lastPath, installed = m.packagePath(ctx, component.Package)
-		if installed {
-			if digest, err := m.remoteDigest(ctx, lastPath); err == nil && strings.EqualFold(digest, component.SHA256) {
-				return lastPath, true, true
+		lastPath, err = m.packagePath(ctx, component.Package)
+		if err == nil && lastPath != "" {
+			var digest string
+			digest, err = m.remoteDigest(ctx, lastPath)
+			if err == nil && strings.EqualFold(digest, component.SHA256) {
+				return lastPath, true, nil
 			}
 		}
 		if attempt+1 < packageMatchAttempts {
@@ -406,25 +427,62 @@ func (m *Manager) packageMatch(ctx context.Context, component runtimebundle.Comp
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return lastPath, installed, false
+				return "", false, ctx.Err()
 			case <-timer.C:
 			}
 		}
 	}
-	return lastPath, installed, false
-}
-func (m *Manager) packagePath(ctx context.Context, pkg string) (string, bool) {
-	output, err := m.executor.Run(ctx, "pm", "path", pkg)
 	if err != nil {
-		return "", false
+		return "", false, fmt.Errorf("inspect installed package %s: %w", component.Package, err)
 	}
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "package:") {
-			return strings.TrimPrefix(line, "package:"), true
+	return lastPath, false, nil
+}
+func (m *Manager) packagePath(ctx context.Context, pkg string) (string, error) {
+	output, pathErr := m.executor.Run(ctx, "pm", "path", pkg)
+	if pathErr == nil {
+		for _, line := range strings.Split(output, "\n") {
+			if path, ok := strings.CutPrefix(strings.TrimSpace(line), "package:"); ok && filepath.IsAbs(path) {
+				return path, nil
+			}
 		}
 	}
-	return "", false
+	// A missing package can make pm path exit unsuccessfully. Only a
+	// successful exact-name inventory check can establish that it is absent.
+	list, err := m.executor.Run(ctx, "pm", "list", "packages", pkg)
+	if err != nil {
+		return "", errors.Join(pathErr, commandError("pm list packages "+pkg, list, err))
+	}
+	for _, line := range strings.Fields(list) {
+		name, ok := strings.CutPrefix(line, "package:")
+		if !ok || name == "" {
+			return "", fmt.Errorf("unexpected package inventory for %s: %s", pkg, list)
+		}
+		if name == pkg {
+			return "", commandError("cannot resolve installed APK path for "+pkg, output, pathErr)
+		}
+	}
+	return "", nil
+}
+
+func (m *Manager) backupPackage(ctx context.Context, installedPath, target string) (string, error) {
+	file, err := os.CreateTemp(filepath.Dir(target), filepath.Base(target)+".installed.previous-*.apk")
+	if err != nil {
+		return "", err
+	}
+	path := file.Name()
+	if err := file.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	if output, err := m.executor.Run(ctx, "cp", "-f", installedPath, path); err != nil {
+		_ = os.Remove(path)
+		return "", commandError("backup installed APK", output, err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("prepare readable rollback APK: %w", err)
+	}
+	return path, nil
 }
 func (m *Manager) remoteDigest(ctx context.Context, path string) (string, error) {
 	output, err := m.executor.Run(ctx, "sha256sum", path)
@@ -437,16 +495,33 @@ func (m *Manager) remoteDigest(ctx context.Context, path string) (string, error)
 	}
 	return fields[0], nil
 }
-func (m *Manager) rollbackPackages(ctx context.Context, changes []packageChange) {
+func (m *Manager) rollbackPackages(ctx context.Context, changes []packageChange) error {
+	var failures []error
 	for index := len(changes) - 1; index >= 0; index-- {
 		change := changes[index]
+		// A failed install often exhausted its own deadline. Give each
+		// compensation a bounded opportunity even if a prior one timed out.
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
+		var output string
+		var err error
 		if change.existed {
-			_, _ = m.executor.Run(ctx, "pm", "install", "-r", "-d", change.backup)
-			_, _ = m.executor.Run(ctx, "rm", "-f", change.backup)
+			output, err = m.executor.Run(recovery, "pm", "install", "-r", "-d", change.backup)
+			if err != nil || strings.TrimSpace(output) != "Success" {
+				failures = append(failures, commandError("restore "+change.pkg+" from retained "+change.backup, output, err))
+			} else if err := os.Remove(change.backup); err != nil {
+				failures = append(failures, fmt.Errorf("remove restored backup %s: %w", change.backup, err))
+			}
 		} else {
-			_, _ = m.executor.Run(ctx, "pm", "uninstall", change.pkg)
+			output, err = m.executor.Run(recovery, "pm", "uninstall", change.pkg)
+			if err != nil || strings.TrimSpace(output) != "Success" {
+				if path, queryErr := m.packagePath(recovery, change.pkg); queryErr != nil || path != "" {
+					failures = append(failures, errors.Join(commandError("roll back install of "+change.pkg, output, err), queryErr))
+				}
+			}
 		}
+		cancel()
 	}
+	return errors.Join(failures...)
 }
 func commitPackages(changes []packageChange) {
 	for _, change := range changes {

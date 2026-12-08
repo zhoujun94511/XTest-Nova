@@ -9,36 +9,52 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zhoujun94511/xtest-nova/agent/internal/runner"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
-var packagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 var requestPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 type Config struct {
-	RequestID          string          `json:"requestId,omitempty"`
-	Package            string          `json:"package"`
-	MaxSteps           int             `json:"maxSteps"`
-	DurationSeconds    int             `json:"durationSeconds,omitempty"`
-	IntervalMillis     int             `json:"intervalMillis"`
-	Seed               int64           `json:"seed,omitempty"`
-	Execute            bool            `json:"execute"`
-	EnableScroll       bool            `json:"enableScroll"`
-	EnableBacktrack    bool            `json:"enableBacktrack"`
-	RecoverPopups      bool            `json:"recoverPopups"`
-	SpecialHandling    SpecialHandling `json:"specialHandling,omitempty"`
-	MaxBacktracks      int             `json:"maxBacktracks"`
-	ExpectedActivities []string        `json:"expectedActivities,omitempty"`
-	Rules              Rules           `json:"rules,omitempty"`
-	InputStrategy      InputStrategy   `json:"inputStrategy,omitempty"`
-	FreshnessMode      string          `json:"freshnessMode,omitempty"`
-	VersionCode        int64           `json:"versionCode,omitempty"`
-	ActivityMode       string          `json:"activityMode,omitempty"`
-	Activities         []string        `json:"activities,omitempty"`
-	ControlBlacklist   []string        `json:"controlBlacklist,omitempty"`
-	RenderFallbackMode string          `json:"renderFallbackMode,omitempty"`
-	LowBatteryExit     bool            `json:"lowBatteryExit,omitempty"`
-	MinBattery         int             `json:"minBatteryPercent,omitempty"`
-	TargetCases        []TargetCase    `json:"targetCases,omitempty"`
+	BlockedRegions      []sessionpolicy.ControlRegion `json:"blockedRegions,omitempty"`
+	HandoffActivities   []string                      `json:"handoffActivities,omitempty"`
+	StopOnScreenOff     bool                          `json:"stopOnScreenOff,omitempty"`
+	AdvancedGestures    bool                          `json:"advancedGestures,omitempty"`
+	RequestID           string                        `json:"requestId,omitempty"`
+	Package             string                        `json:"package"`
+	MaxSteps            int                           `json:"maxSteps"`
+	DurationSeconds     int                           `json:"durationSeconds,omitempty"`
+	RequireFullDuration bool                          `json:"requireFullDuration,omitempty"`
+	IntervalMillis      int                           `json:"intervalMillis"`
+	Seed                int64                         `json:"seed,omitempty"`
+	Execute             bool                          `json:"execute"`
+	SkipScreenshots     bool                          `json:"skipScreenshots,omitempty"`
+	EnableScroll        bool                          `json:"enableScroll"`
+	EnableBacktrack     bool                          `json:"enableBacktrack"`
+	RecoverPopups       bool                          `json:"recoverPopups"`
+	SpecialHandling     SpecialHandling               `json:"specialHandling,omitempty"`
+	PickerFixtureSHA256 string                        `json:"pickerFixtureSha256,omitempty"`
+	MaxBacktracks       int                           `json:"maxBacktracks"`
+	ExpectedActivities  []string                      `json:"expectedActivities,omitempty"`
+
+	runner.BusinessScope
+	Rules              Rules         `json:"rules,omitempty"`
+	InputStrategy      InputStrategy `json:"inputStrategy,omitempty"`
+	FreshnessMode      string        `json:"freshnessMode,omitempty"`
+	VersionCode        int64         `json:"versionCode,omitempty"`
+	ActivityMode       string        `json:"activityMode,omitempty"`
+	Activities         []string      `json:"activities,omitempty"`
+	ControlBlacklist   []string      `json:"controlBlacklist,omitempty"`
+	RenderFallbackMode string        `json:"renderFallbackMode,omitempty"`
+	LowBatteryExit     bool          `json:"lowBatteryExit,omitempty"`
+	MinBattery         int           `json:"minBatteryPercent,omitempty"`
+	TargetCases        []TargetCase  `json:"targetCases,omitempty"`
+}
+
+// DefaultConfig provides the wire defaults. Decoding over it preserves explicit false values.
+func DefaultConfig() Config {
+	return Config{EnableScroll: true, EnableBacktrack: true, RecoverPopups: true}
 }
 
 type TargetCase struct {
@@ -49,7 +65,7 @@ type TargetCase struct {
 
 func (c *Config) normalize() error {
 	c.Package = strings.TrimSpace(c.Package)
-	if !packagePattern.MatchString(c.Package) {
+	if !sessionpolicy.ValidPackage(c.Package) {
 		return errors.New("invalid Android package name")
 	}
 	if c.RequestID != "" && !requestPattern.MatchString(c.RequestID) {
@@ -104,6 +120,9 @@ func (c *Config) normalize() error {
 	if c.RenderFallbackMode != "" && c.RenderFallbackMode != "off" && c.RenderFallbackMode != "bounded" && c.RenderFallbackMode != "continuous" {
 		return errors.New("renderFallbackMode must be off, bounded, or continuous")
 	}
+	if err := sessionpolicy.Validate(c.Package, c.HandoffActivities, c.BlockedRegions); err != nil {
+		return err
+	}
 	if c.LowBatteryExit && (c.MinBattery < 1 || c.MinBattery > 100) {
 		return errors.New("minBatteryPercent must be between 1 and 100")
 	}
@@ -117,10 +136,13 @@ func (c *Config) normalize() error {
 		return errors.New("each rule list is limited to 100 entries")
 	}
 	if len(c.ExpectedActivities) > 500 {
-		return errors.New("expectedActivities is limited to 500 entries")
+		return errors.New("activity coverage lists are limited to 500 entries")
 	}
 	if err := c.SpecialHandling.normalize(); err != nil {
 		return err
+	}
+	if c.PickerFixtureSHA256 != "" && !pickerDigest.MatchString(c.PickerFixtureSHA256) {
+		return errors.New("pickerFixtureSha256 must be a lowercase SHA-256 digest")
 	}
 	seenActivities := map[string]struct{}{}
 	cleanActivities := make([]string, 0, len(c.ExpectedActivities))
@@ -135,17 +157,26 @@ func (c *Config) normalize() error {
 		}
 	}
 	c.ExpectedActivities = cleanActivities
-	return nil
+	return c.BusinessScope.Validate(c.Package)
 }
 
 // Validate checks a copy so scenario files can be verified without applying
 // generated runtime values to the source document.
-func (c *Config) Validate() error { return c.normalize() }
+func (c Config) Validate() error { return c.normalize() }
 
 func configFingerprint(config Config) string {
 	encoded, _ := json.Marshal(config)
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
+}
+
+// EvaluationDigest groups runs with the same normalized exploration configuration.
+func (c Config) EvaluationDigest() string {
+	if err := c.normalize(); err != nil {
+		return ""
+	}
+	c.RequestID = ""
+	return configFingerprint(c)
 }
 
 func observationID(requestID string, sequence int, fingerprint string) string {

@@ -24,6 +24,7 @@ type diagnosticSource interface {
 }
 
 type diagnosticCapture struct {
+	EndedAt         time.Time
 	Logcat          string
 	IncidentLog     string
 	LastANR         string
@@ -34,6 +35,17 @@ type diagnosticCapture struct {
 	Truncated       bool
 	Errors          []string
 	Sources         map[string]DiagnosticSourceState
+}
+
+// DiagnosticWindow describes the requested session interval and the portion
+// of the general log retained after filtering and head/tail bounding.
+type DiagnosticWindow struct {
+	RequestedStartAt string `json:"requestedStartAt,omitempty"`
+	RequestedEndAt   string `json:"requestedEndAt,omitempty"`
+	RetainedStartAt  string `json:"retainedStartAt,omitempty"`
+	RetainedEndAt    string `json:"retainedEndAt,omitempty"`
+	Retention        string `json:"retention,omitempty"`
+	Truncated        bool   `json:"truncated,omitempty"`
 }
 
 type DiagnosticSourceState struct {
@@ -175,19 +187,31 @@ func scopedLogcatSnapshot(ctx context.Context, packageName, since string) (strin
 }
 
 type diagnosticIncident struct {
-	Kind             string            `json:"kind"`
-	Time             string            `json:"time,omitempty"`
-	PID              int               `json:"pid,omitempty"`
-	Summary          string            `json:"summary"`
-	Fingerprint      string            `json:"fingerprint"`
-	Occurrences      int               `json:"occurrences"`
-	FirstSeenAt      string            `json:"firstSeenAt,omitempty"`
-	LastSeenAt       string            `json:"lastSeenAt,omitempty"`
-	RepeatSummary    string            `json:"repeatSummary,omitempty"`
-	Sources          []string          `json:"sources,omitempty"`
-	PrecedingActions []precedingAction `json:"precedingActions,omitempty"`
-	source           string
-	parsedTime       time.Time
+	javaStack          []string
+	javaStackKey       string
+	Kind               string               `json:"kind"`
+	Time               string               `json:"time,omitempty"`
+	PID                int                  `json:"pid,omitempty"`
+	Summary            string               `json:"summary"`
+	Fingerprint        string               `json:"fingerprint"`
+	EvidenceDirectory  string               `json:"evidenceDirectory,omitempty"`
+	FingerprintVersion string               `json:"fingerprintVersion,omitempty"`
+	Occurrences        int                  `json:"occurrences"`
+	FirstSeenAt        string               `json:"firstSeenAt,omitempty"`
+	LastSeenAt         string               `json:"lastSeenAt,omitempty"`
+	RepeatSummary      string               `json:"repeatSummary,omitempty"`
+	Sources            []string             `json:"sources,omitempty"`
+	PrecedingActions   []precedingAction    `json:"precedingActions,omitempty"`
+	LastTap            *precedingAction     `json:"lastTap,omitempty"`
+	LastCompletedTap   *precedingAction     `json:"lastCompletedTap,omitempty"`
+	InFlightTap        *precedingAction     `json:"inFlightTap,omitempty"`
+	Members            []diagnosticIncident `json:"-"`
+	OccurrenceDetails  []diagnosticIncident `json:"occurrenceDetails,omitempty"`
+	source             string
+	parsedTime         time.Time
+	nativeSignals      map[string]diagnosticSignal
+	anrProcess         string
+	anrReportKey       string
 }
 
 type diagnosticReport struct {
@@ -198,6 +222,7 @@ type diagnosticReport struct {
 	Complete      bool                             `json:"complete"`
 	Truncated     bool                             `json:"truncated,omitempty"`
 	Redacted      bool                             `json:"redacted"`
+	Window        DiagnosticWindow                 `json:"captureWindow,omitempty"`
 	Sources       map[string]DiagnosticSourceState `json:"sources,omitempty"`
 	Incidents     []diagnosticIncident             `json:"incidents"`
 	Errors        []string                         `json:"collectionErrors,omitempty"`
@@ -219,13 +244,14 @@ type diagnosticResult struct {
 	AbnormalExits     int
 	Sources           map[string]DiagnosticSourceState
 	Errors            []string
+	Window            DiagnosticWindow
 }
 
 var (
 	processPIDPattern  = regexp.MustCompile(`(?i)Process:\s*[^,]+,\s*PID:\s*(\d+)`)
 	startPIDPattern    = regexp.MustCompile(`(?i)Start proc\s+(\d+):`)
 	nativePIDPattern   = regexp.MustCompile(`(?i)pid:\s*(\d+)`)
-	eventFieldsPattern = regexp.MustCompile(`(?i)am_(?:crash|anr):\s*\[([^]]+)]`)
+	eventFieldsPattern = regexp.MustCompile(`^(?:[\d.]+\s+\d+\s+\d+\s+[VDIWEFAS]\s+)?am_(?:crash|anr)\s*:\s*(\[[^]]+])`)
 )
 
 func analyzeDiagnostics(capture diagnosticCapture, packageName string, startedAt time.Time) diagnosticResult {
@@ -248,32 +274,32 @@ func analyzeDiagnostics(capture diagnosticCapture, packageName string, startedAt
 	type sourcedLine struct{ line, source string }
 	lines := make([]sourcedLine, 0)
 	for _, item := range []struct{ value, source string }{{capture.Logcat, "general_log"}, {capture.IncidentLog, "incident_buffers"}} {
-		for _, line := range sessionLogLines(item.value, startedAt) {
+		for _, line := range sessionLogLines(item.value, startedAt, capture.EndedAt) {
 			lines = append(lines, sourcedLine{line: line, source: item.source})
 		}
 	}
 	pids := map[int]bool{}
 	for _, item := range lines {
 		line := item.line
-		if !strings.Contains(line, packageName) {
+		if !filterPackageMention(line, packageName) || foreignLogSubject(line, packageName) {
 			continue
 		}
-		for _, pattern := range []*regexp.Regexp{processPIDPattern, startPIDPattern, nativePIDPattern} {
-			if match := pattern.FindStringSubmatch(line); len(match) == 2 {
-				if pid, err := strconv.Atoi(match[1]); err == nil {
-					pids[pid] = true
-				}
-			}
-		}
-		if pid := diagnosticEventPID(line); pid > 0 {
+		if pid := diagnosticPID(line, 0); pid > 0 {
 			pids[pid] = true
 		}
 	}
 	var scoped, nativeLines []string
+	fatalOffsets := map[int]int{}
+	var anrBlock anrLogBlock
+	anrReportPIDs := map[string]int{}
 	for _, item := range lines {
 		line := item.line
 		pid, timestamp := logcatHeader(line)
-		relevant := strings.Contains(line, packageName) || pids[pid]
+		reportKey, reportPID := anrBlock.observe(line, packageName)
+		if reportPID > 0 {
+			anrReportPIDs[reportKey] = reportPID
+		}
+		relevant := (reportKey != "" || filterPackageMention(line, packageName) || pids[pid]) && !foreignLogSubject(line, packageName)
 		if !relevant {
 			continue
 		}
@@ -281,30 +307,54 @@ func analyzeDiagnostics(capture diagnosticCapture, packageName string, startedAt
 		// their retained head and tail intact instead of applying a second
 		// head-only cap that would discard the session ending again.
 		scoped = append(scoped, trimDiagnosticLine(line))
-		lower := strings.ToLower(line)
+		header := liveLogPrefix.FindStringSubmatch(line)
+		if len(header) == 0 {
+			continue
+		}
+		tag, message := header[1], header[2]
+		lower := strings.ToLower(message)
 		incidentPID := diagnosticPID(line, pid)
-		nativeAMCrash := strings.Contains(lower, "am_crash:") && (strings.Contains(lower, ",native crash,") || strings.Contains(lower, "segmentation fault"))
-		// Samsung has emitted native am_crash payloads whose first field repeats
-		// the system_server log PID instead of the crashed app PID. Treat that
-		// value as unknown and let the nearby ApplicationExitInfo record supply
-		// the authoritative process PID.
+		nativeAMCrash := tag == "am_crash" && (strings.Contains(lower, ",native crash,") || strings.Contains(lower, "segmentation fault"))
 		if nativeAMCrash && incidentPID == pid {
 			incidentPID = 0
 		}
+		isTombstone := false
+		if tag == "DEBUG" {
+			if m := liveNative.FindStringSubmatch(message); len(m) > 0 {
+				isTombstone = isTargetProcess(packageName, m[2])
+			}
+		}
 		switch {
-		case strings.Contains(lower, "libc:") && strings.Contains(lower, "fatal signal") ||
-			(strings.Contains(lower, "debug:") && strings.Contains(lower, ">>> "+strings.ToLower(packageName)+" <<<") && strings.Contains(lower, "pid:")) ||
-			nativeAMCrash:
+		case tag == "libc" && strings.HasPrefix(lower, "fatal signal ") || isTombstone || nativeAMCrash:
 			result.NativeCrashes = appendIncident(result.NativeCrashes, "native_crash", timestamp, incidentPID, line, item.source)
 			nativeLines = appendBoundedLine(nativeLines, line)
-		case strings.Contains(lower, "anr in "+strings.ToLower(packageName)) || strings.Contains(lower, "am_anr:") || (strings.Contains(lower, "inputdispatcher:") && strings.Contains(lower, "input dispatching timed out")):
-			result.ANRs = appendIncident(result.ANRs, "anr", timestamp, incidentPID, line, item.source)
-		case strings.Contains(lower, "androidruntime:") && strings.Contains(lower, "fatal exception") || strings.Contains(lower, "am_crash:"):
+		case tag == "ActivityManager" || tag == "am_anr":
+			process := anrReportProcess(message)
+			subjectPID := 0 // ActivityManager emits from system_server.
+			if tag == "am_anr" {
+				subjectPID, process = incidentEventProcess(message, pid)
+			}
+			if isTargetProcess(packageName, process) {
+				result.ANRs = appendIncident(result.ANRs, "anr", timestamp, subjectPID, line, item.source)
+				anr := &result.ANRs[len(result.ANRs)-1]
+				anr.anrProcess, anr.anrReportKey = process, reportKey
+			}
+		case tag == "AndroidRuntime" && strings.HasPrefix(lower, "fatal exception") || tag == "am_crash":
+			if tag == "AndroidRuntime" {
+				fatalOffsets[len(result.Crashes)] = len(scoped) - 1
+			}
 			result.Crashes = appendIncident(result.Crashes, "java_crash", timestamp, incidentPID, line, item.source)
 		}
 	}
+	// Two fatal headers can share a millisecond, PID, thread and summary.
+	// Resolve each stack from its own raw header before grouping observations.
+	for index, offset := range fatalOffsets {
+		incident := &result.Crashes[index]
+		incident.javaStack = archivedJavaStack(scoped[offset:], archivedOccurrence{diagnosticIncident: *incident})
+		incident.javaStackKey = crashStackKey(incident.javaStack)
+	}
 	lastANR := filterPackageContext(capture.LastANR, packageName)
-	exitParse := parseExitInfoDetailed(capture.ExitInfo, packageName, startedAt, capture.ExitTimezone)
+	exitParse := parseExitInfoDetailed(capture.ExitInfo, packageName, startedAt, capture.EndedAt, capture.ExitTimezone)
 	result.ExitRecords = aggregateExitRecords(exitParse.Records)
 	if exitParse.Candidates != exitParse.Parsed {
 		exitSource := result.Sources["exit_info"]
@@ -327,9 +377,10 @@ func analyzeDiagnostics(capture diagnosticCapture, packageName string, startedAt
 			result.ANRs = appendIncident(result.ANRs, "anr", record.parsedTime, record.PID, summary, "exit_info")
 		}
 	}
+	resolveNativeEventPIDs(result.NativeCrashes, exitParse.Records)
 	result.Crashes = aggregateIncidents(result.Crashes)
 	result.NativeCrashes = aggregateIncidents(result.NativeCrashes)
-	result.ANRs = aggregateIncidents(result.ANRs)
+	result.ANRs = aggregateIncidents(mergeANRReports(result.ANRs, anrReportPIDs))
 	// Some vendor builds expose a native crash only through
 	// ApplicationExitInfo and do not retain readable debuggerd/tombstone lines
 	// for the shell user. Keep native_crash.txt useful in that case instead of
@@ -351,11 +402,36 @@ func analyzeDiagnostics(capture diagnosticCapture, packageName string, startedAt
 	// context, but classify incidents only from timestamp-scoped logcat lines.
 	result.ScopedLogcat = strings.Join(scoped, "\n")
 	result.NativeLog = strings.Join(nativeLines, "\n")
-	result.Diagnostics = diagnosticMetadata(capture, packageName, startedAt, lastANR)
+	result.Window = diagnosticWindow(capture.Logcat, startedAt, capture.EndedAt, result.GeneralTruncated)
+	result.Diagnostics = diagnosticMetadata(capture, packageName, startedAt, lastANR, result.Window)
 	return result
 }
 
-func sessionLogLines(value string, startedAt time.Time) []string {
+func diagnosticWindow(logcat string, startedAt, endedAt time.Time, truncated bool) DiagnosticWindow {
+	window := DiagnosticWindow{Retention: "full", Truncated: truncated}
+	if !startedAt.IsZero() {
+		window.RequestedStartAt = startedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if !endedAt.IsZero() {
+		window.RequestedEndAt = endedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if truncated {
+		window.Retention = "head-tail"
+	}
+	for _, line := range strings.Split(strings.ReplaceAll(logcat, "\r\n", "\n"), "\n") {
+		_, at := logcatHeader(strings.TrimSpace(line))
+		if at.IsZero() {
+			continue
+		}
+		if window.RetainedStartAt == "" {
+			window.RetainedStartAt = at.UTC().Format(time.RFC3339Nano)
+		}
+		window.RetainedEndAt = at.UTC().Format(time.RFC3339Nano)
+	}
+	return window
+}
+
+func sessionLogLines(value string, startedAt, endedAt time.Time) []string {
 	lines := strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n")
 	result := make([]string, 0, len(lines))
 	threshold := startedAt.Add(-2 * time.Second)
@@ -365,7 +441,7 @@ func sessionLogLines(value string, startedAt time.Time) []string {
 			continue
 		}
 		_, timestamp := logcatHeader(line)
-		if !timestamp.IsZero() && timestamp.Before(threshold) {
+		if !timestamp.IsZero() && (timestamp.Before(threshold) || (!endedAt.IsZero() && timestamp.After(endedAt))) {
 			continue
 		}
 		result = append(result, line)
@@ -419,11 +495,14 @@ type exitInfoParseResult struct {
 }
 
 func parseExitInfo(value, packageName string, startedAt time.Time, timezone string) []processExitRecord {
-	return parseExitInfoDetailed(value, packageName, startedAt, timezone).Records
+	return parseExitInfoDetailed(value, packageName, startedAt, time.Time{}, timezone).Records
 }
 
-func parseExitInfoDetailed(value, packageName string, startedAt time.Time, timezone string) exitInfoParseResult {
+func parseExitInfoDetailed(value, packageName string, startedAt, endedAt time.Time, timezone string) exitInfoParseResult {
 	_ = packageName // dumpsys scopes the records to the requested package/UID.
+	if endedAt.IsZero() {
+		endedAt = time.Now().Add(2 * time.Second)
+	}
 	location := time.UTC
 	if match := regexp.MustCompile(`^([+-])(\d{2})(\d{2})$`).FindStringSubmatch(strings.TrimSpace(timezone)); len(match) == 4 {
 		hours, _ := strconv.Atoi(match[2])
@@ -465,7 +544,7 @@ func parseExitInfoDetailed(value, packageName string, startedAt time.Time, timez
 			}
 			pid, _ := strconv.Atoi(match[2])
 			current = &processExitRecord{Timestamp: parsed.UTC().Format(time.RFC3339Nano), PID: pid, ReasonCode: -1, parsedTime: parsed.UTC()}
-			inWindow = !parsed.Before(startedAt) && !parsed.After(time.Now().Add(2*time.Second))
+			inWindow = !parsed.Before(startedAt) && !parsed.After(endedAt)
 		}
 		if current == nil {
 			continue
@@ -526,18 +605,31 @@ func logcatHeader(line string) (int, time.Time) {
 	if len(fields) < 3 {
 		return 0, time.Time{}
 	}
-	seconds, _ := strconv.ParseFloat(fields[0], 64)
 	// Android's plain `logcat -v epoch` prefix is: epoch PID TID priority.
 	// fields[2] is the thread ID and must not be used for process correlation.
 	pid, _ := strconv.Atoi(fields[1])
-	if seconds <= 0 {
+	whole, fraction, _ := strings.Cut(fields[0], ".")
+	seconds, err := strconv.ParseInt(whole, 10, 64)
+	if err != nil || seconds <= 0 || len(fraction) > 9 {
 		return pid, time.Time{}
 	}
-	nanos := int64(seconds * float64(time.Second))
-	return pid, time.Unix(0, nanos).UTC()
+	var nanos int64
+	for _, digit := range fraction {
+		if digit < '0' || digit > '9' {
+			return pid, time.Time{}
+		}
+		nanos = 10*nanos + int64(digit-'0')
+	}
+	for i := len(fraction); i < 9; i++ {
+		nanos *= 10
+	}
+	return pid, time.Unix(seconds, nanos).UTC()
 }
 
 func diagnosticPID(line string, fallback int) int {
+	if pid, process := diagnosticEventSubject(line); process != "" {
+		return pid
+	}
 	for _, pattern := range []*regexp.Regexp{processPIDPattern, nativePIDPattern, startPIDPattern} {
 		if match := pattern.FindStringSubmatch(line); len(match) == 2 {
 			if pid, err := strconv.Atoi(match[1]); err == nil {
@@ -545,28 +637,24 @@ func diagnosticPID(line string, fallback int) int {
 			}
 		}
 	}
-	if pid := diagnosticEventPID(line); pid > 0 {
-		return pid
-	}
 	return fallback
 }
 
 func diagnosticEventPID(line string) int {
+	pid, _ := diagnosticEventSubject(line)
+	return pid
+}
+
+func diagnosticEventSubject(line string) (int, string) {
+	if !strings.Contains(line, "am_crash") && !strings.Contains(line, "am_anr") {
+		return 0, ""
+	}
 	match := eventFieldsPattern.FindStringSubmatch(line)
 	if len(match) != 2 {
-		return 0
+		return 0, ""
 	}
-	pid := 0
-	for _, field := range strings.Split(match[1], ",") {
-		field = strings.TrimSpace(field)
-		if strings.Contains(field, ".") {
-			break
-		}
-		if candidate, err := strconv.Atoi(field); err == nil && candidate > 0 {
-			pid = candidate
-		}
-	}
-	return pid
+	emitter, _ := logcatHeader(line)
+	return incidentEventProcess(match[1], emitter)
 }
 
 func appendIncident(values []diagnosticIncident, kind string, timestamp time.Time, pid int, summary, source string) []diagnosticIncident {
@@ -605,6 +693,9 @@ func aggregateIncidents(observations []diagnosticIncident) []diagnosticIncident 
 			if candidate.Kind != observation.Kind || (candidate.PID != observation.PID && candidate.PID != 0 && observation.PID != 0) {
 				continue
 			}
+			if !compatibleJavaStacks(candidate.javaStack, observation.javaStack) {
+				continue
+			}
 			delta := observation.parsedTime.Sub(candidate.parsedTime)
 			sameOccurrence := !candidate.parsedTime.IsZero() && !observation.parsedTime.IsZero() && delta >= 0 && sameIncidentOccurrence(*candidate, observation, delta)
 			if !sameOccurrence && (candidate.parsedTime.IsZero() || observation.parsedTime.IsZero()) {
@@ -613,7 +704,13 @@ func aggregateIncidents(observations []diagnosticIncident) []diagnosticIncident 
 			if !sameOccurrence {
 				break
 			}
+			if candidate.nativeSignals != nil {
+				candidate.nativeSignals[nativeSignalTag(observation)] = diagnosticSignal{observation.parsedTime, observation.Summary}
+			}
 			candidate.Sources = appendUnique(candidate.Sources, candidate.source, observation.source)
+			if len(observation.javaStack) > len(candidate.javaStack) {
+				candidate.javaStackKey, candidate.javaStack = observation.javaStackKey, observation.javaStack
+			}
 			if incidentEvidenceRank(observation.Summary) > incidentEvidenceRank(candidate.Summary) {
 				candidate.Summary = observation.Summary
 				candidate.source = observation.source
@@ -629,13 +726,23 @@ func aggregateIncidents(observations []diagnosticIncident) []diagnosticIncident 
 			break
 		}
 		if !merged {
-			observation.Sources = appendUnique(nil, observation.source)
+			observation.Sources = appendUnique(observation.Sources, observation.source)
+			if observation.Kind == "native_crash" {
+				observation.nativeSignals = map[string]diagnosticSignal{nativeSignalTag(observation): {observation.parsedTime, observation.Summary}}
+			}
 			occurrences = append(occurrences, observation)
 		}
 	}
 	aggregated := make([]diagnosticIncident, 0, len(occurrences))
 	for _, occurrence := range occurrences {
+		occurrence.nativeSignals = nil
+		// Correlate actions with the earliest signal of this occurrence, even
+		// when a later buffer entry or exit-info supplied stronger evidence.
+		if first, err := time.Parse(time.RFC3339Nano, occurrence.FirstSeenAt); err == nil {
+			occurrence.parsedTime = first
+		}
 		occurrence.Fingerprint = incidentFingerprint(occurrence.Kind, occurrence.Summary)
+		occurrence.Occurrences = 1
 		matched := -1
 		for index := range aggregated {
 			if aggregated[index].Fingerprint == occurrence.Fingerprint {
@@ -644,11 +751,12 @@ func aggregateIncidents(observations []diagnosticIncident) []diagnosticIncident 
 			}
 		}
 		if matched < 0 {
-			occurrence.Occurrences = 1
+			occurrence.Members = []diagnosticIncident{occurrence}
 			aggregated = append(aggregated, occurrence)
 			continue
 		}
 		item := &aggregated[matched]
+		item.Members = append(item.Members, occurrence)
 		item.Occurrences++
 		item.Sources = appendUnique(item.Sources, occurrence.Sources...)
 		if occurrence.LastSeenAt != "" {
@@ -664,6 +772,19 @@ func aggregateIncidents(observations []diagnosticIncident) []diagnosticIncident 
 }
 
 func sameIncidentOccurrence(left, right diagnosticIncident, delta time.Duration) bool {
+	if left.Kind == "native_crash" && left.nativeSignals != nil {
+		tag := nativeSignalTag(right)
+		if previous, ok := left.nativeSignals[tag]; ok {
+			return previous.at.Equal(right.parsedTime) && previous.line == right.Summary
+		}
+		if left.PID <= 0 || left.PID != right.PID || tag == "" {
+			return false
+		}
+		if _, hasExit := left.nativeSignals["exit_info"]; hasExit || tag == "exit_info" {
+			return delta <= 2*time.Second
+		}
+		return delta <= 500*time.Millisecond
+	}
 	if left.Summary == right.Summary {
 		return delta <= 2*time.Second
 	}
@@ -681,10 +802,6 @@ func duplicateIncidentRepresentation(kind, left, right string) bool {
 	switch kind {
 	case "java_crash":
 		return pair("fatal exception", "am_crash:")
-	case "native_crash":
-		return pair("fatal signal", ">>>")
-	case "anr":
-		return pair("am_anr:", "input dispatching timed out") || pair("am_anr:", "anr in ")
 	default:
 		return false
 	}
@@ -782,8 +899,8 @@ func trimDiagnosticLine(value string) string {
 func filterPackageLines(value, packageName string) string {
 	var result []string
 	for _, line := range strings.Split(strings.ReplaceAll(value, "\r\n", "\n"), "\n") {
-		if strings.Contains(line, packageName) {
-			result = appendBoundedLine(result, line)
+		if filterPackageMention(line, packageName) {
+			result = appendBoundedLine(result, redactDiagnosticLine(line))
 		}
 	}
 	return strings.Join(result, "\n")
@@ -791,19 +908,20 @@ func filterPackageLines(value, packageName string) string {
 
 func filterPackageContext(value, packageName string) string {
 	value = strings.ReplaceAll(value, "\r\n", "\n")
-	if !strings.Contains(value, packageName) {
+	if !filterPackageMention(value, packageName) {
 		return ""
 	}
 	var result []string
 	for _, line := range strings.Split(value, "\n") {
-		result = appendBoundedLine(result, line)
+		result = appendBoundedLine(result, redactDiagnosticLine(line))
 	}
 	return strings.Join(result, "\n")
 }
 
-func diagnosticMetadata(capture diagnosticCapture, packageName string, startedAt time.Time, lastANR string) string {
+func diagnosticMetadata(capture diagnosticCapture, packageName string, startedAt time.Time, lastANR string, window DiagnosticWindow) string {
 	var value strings.Builder
 	value.WriteString(fmt.Sprintf("package=%s\nstartedAt=%s\nlogcatAvailable=%t\ntruncated=%t\nredacted=true\n", packageName, startedAt.UTC().Format(time.RFC3339Nano), capture.LogcatAvailable, capture.Truncated))
+	value.WriteString(fmt.Sprintf("captureWindow.requestedStartAt=%s\ncaptureWindow.requestedEndAt=%s\ncaptureWindow.retainedStartAt=%s\ncaptureWindow.retainedEndAt=%s\ncaptureWindow.retention=%s\ncaptureWindow.truncated=%t\n", window.RequestedStartAt, window.RequestedEndAt, window.RetainedStartAt, window.RetainedEndAt, window.Retention, window.Truncated))
 	keys := make([]string, 0, len(capture.Sources))
 	for name := range capture.Sources {
 		keys = append(keys, name)
@@ -832,11 +950,11 @@ func diagnosticMetadata(capture diagnosticCapture, packageName string, startedAt
 	return value.String()
 }
 
-func writeDiagnosticReport(path, schemaVersion, packageName string, available, complete, truncated bool, incidents []diagnosticIncident, sources map[string]DiagnosticSourceState, collectionErrors []string) error {
+func writeDiagnosticReport(path, schemaVersion, packageName string, available, complete, truncated bool, incidents []diagnosticIncident, sources map[string]DiagnosticSourceState, collectionErrors []string, window DiagnosticWindow) error {
 	if incidents == nil {
 		incidents = []diagnosticIncident{}
 	}
-	report := diagnosticReport{SchemaVersion: schemaVersion, Package: packageName, CapturedAt: time.Now().UTC().Format(time.RFC3339Nano), Available: available, Complete: complete, Truncated: truncated, Redacted: true, Sources: sources, Incidents: incidents, Errors: collectionErrors}
+	report := diagnosticReport{SchemaVersion: schemaVersion, Package: packageName, CapturedAt: time.Now().UTC().Format(time.RFC3339Nano), Available: available, Complete: complete, Truncated: truncated, Redacted: true, Window: window, Sources: sources, Incidents: incidents, Errors: collectionErrors}
 	content, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return err
@@ -847,14 +965,36 @@ func writeDiagnosticReport(path, schemaVersion, packageName string, available, c
 const precedingActionLimit = 8
 
 type precedingAction struct {
-	Time     string `json:"time,omitempty"`
-	Activity string `json:"activity,omitempty"`
-	Action   string `json:"action"`
+	Time            string `json:"time,omitempty"`
+	StepID          string `json:"stepId,omitempty"`
+	DispatchedAt    string `json:"dispatchedAt,omitempty"`
+	FinishedAt      string `json:"finishedAt,omitempty"`
+	CommandResult   string `json:"commandResult,omitempty"`
+	StateAtIncident string `json:"stateAtIncident,omitempty"`
+	Activity        string `json:"activity,omitempty"`
+	Action          string `json:"action"`
+	Type            string `json:"type,omitempty"`
+	X               *int   `json:"x,omitempty"`
+	Y               *int   `json:"y,omitempty"`
 }
 
 type timedAction struct {
-	at time.Time
+	at         time.Time
+	finishedAt time.Time
 	precedingAction
+}
+
+func (a timedAction) atIncident(at time.Time) precedingAction {
+	entry := a.precedingAction
+	if entry.CommandResult == "" {
+		return entry
+	}
+	if a.finishedAt.IsZero() || a.finishedAt.After(at) {
+		entry.StateAtIncident = "in_flight"
+	} else {
+		entry.StateAtIncident = entry.CommandResult
+	}
+	return entry
 }
 
 func attachPrecedingActions(incidents []diagnosticIncident, eventPath string) {
@@ -862,8 +1002,17 @@ func attachPrecedingActions(incidents []diagnosticIncident, eventPath string) {
 	if err != nil || len(actions) == 0 {
 		return
 	}
-	for index := range incidents {
-		incidents[index].PrecedingActions = actionsBefore(actions, incidents[index].parsedTime, precedingActionLimit)
+	attachIncidentActions(incidents, actions)
+}
+
+func attachIncidentActions(incidents []diagnosticIncident, actions []timedAction) {
+	for i := range incidents {
+		entry := &incidents[i]
+		entry.PrecedingActions = actionsBefore(actions, entry.parsedTime, precedingActionLimit)
+		attachTapEvidence(entry, actions)
+		if len(entry.Members) > 0 {
+			attachIncidentActions(entry.Members, actions)
+		}
 	}
 }
 
@@ -876,54 +1025,119 @@ func readActionTrail(path string) ([]timedAction, error) {
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	var actions []timedAction
+	points := make(map[string]int)
 	for scanner.Scan() {
 		var event eventRecord
 		if json.Unmarshal(scanner.Bytes(), &event) != nil {
 			continue
 		}
-		label := actionTrailLabel(event)
+		if event.State == "point_finished" {
+			if i, ok := points[event.PointID]; ok && (event.Outcome == "succeeded" || event.Outcome == "failed") && event.Time > 0 {
+				point := &actions[i]
+				point.finishedAt = time.UnixMilli(event.Time).UTC()
+				point.FinishedAt = point.finishedAt.Format(time.RFC3339Nano)
+				point.CommandResult = event.Outcome
+			}
+			continue
+		}
+		kind, label := actionTrailEntry(event)
 		if label == "" {
 			continue
 		}
-		item := timedAction{precedingAction: precedingAction{Activity: event.Activity, Action: label}}
+		item := timedAction{precedingAction: precedingAction{Activity: event.Activity, Action: label, Type: kind}}
+		if (kind == "tap" || kind == "long_press") && event.X != nil && event.Y != nil && *event.X >= 0 && *event.Y >= 0 {
+			item.X, item.Y = event.X, event.Y
+		}
 		if event.Time > 0 {
 			item.at = time.UnixMilli(event.Time).UTC()
 			item.Time = item.at.Format(time.RFC3339Nano)
 		}
+		if event.State == "point_dispatched" {
+			if event.PointID == "" || item.at.IsZero() {
+				continue
+			}
+			points[event.PointID] = len(actions)
+			item.StepID, item.DispatchedAt, item.CommandResult = event.PointID, item.Time, "pending"
+		} else if i, ok := points[event.PointID]; ok && (kind == "tap" || kind == "long_press") {
+			// The high-level event names the same command after its return.
+			actions[i].Action = label
+			continue
+		}
 		actions = append(actions, item)
 	}
+	sort.SliceStable(actions, func(i, j int) bool { return actions[i].at.Before(actions[j].at) })
 	return actions, scanner.Err()
 }
 
-func actionTrailLabel(event eventRecord) string {
+func actionTrailEntry(event eventRecord) (kind, label string) {
 	switch event.State {
-	case "node_tap":
-		return "tap|" + event.Node
-	case "node_long_click":
-		return "long|" + event.Node
-	case "node_scroll":
-		return "scroll|" + event.Node
-	case "node_input":
-		return "input|" + event.Node
-	case "dfs_backtrack":
-		return "back"
-	case "fallback_action":
-		if event.Action != "" {
-			return event.Action
+	case "point_dispatched":
+		if event.Gesture == "tap" || event.Gesture == "long_press" {
+			return event.Gesture, event.Gesture
 		}
-		return "fallback|" + event.Node
-	default:
-		return ""
+	case "advanced_gesture_requested":
+		if event.Gesture == "pinch" || event.Gesture == "rotate" {
+			return event.Gesture, event.Gesture
+		}
+	case "node_tap", "input_focus_tap":
+		return "tap", "tap|" + event.Node
+	case "node_long_click":
+		return "long_press", "long|" + event.Node
+	case "node_scroll":
+		return "scroll", "scroll|" + event.Node
+	case "node_input":
+		return "input", "input|" + event.Node
+	case "dfs_backtrack":
+		return "back", "back"
+	case "special_action":
+		if event.Gesture == "tap" {
+			return "tap", "special_tap|" + event.Node
+		}
+	case "coordinate_action":
+		if event.Gesture == "tap" || event.Gesture == "swipe" {
+			return event.Gesture, "coordinate_" + event.Gesture
+		}
+	}
+	return "", ""
+}
+
+// The command can return successfully after Android has already logged the
+// crash. Only a confirmed command supplies a point for projection; the record
+// of a dispatched but failed or unconfirmed command stays available separately.
+func attachTapEvidence(entry *diagnosticIncident, actions []timedAction) {
+	at := entry.parsedTime
+	entry.LastTap, entry.InFlightTap, entry.LastCompletedTap = nil, nil, nil
+	for i := range actions {
+		a := &actions[i]
+		if (a.Type != "tap" && a.Type != "long_press" && a.Type != "pinch" && a.Type != "rotate") || a.at.IsZero() || a.at.After(at) {
+			continue
+		}
+		point := a.atIncident(at)
+		if point.StateAtIncident == "in_flight" {
+			entry.InFlightTap = &point
+			entry.LastTap = nil
+			if point.CommandResult == "succeeded" && point.X != nil && point.Y != nil {
+				entry.LastTap = &point
+			}
+			continue
+		}
+		if point.CommandResult == "failed" {
+			continue
+		}
+		entry.LastTap, entry.LastCompletedTap, entry.InFlightTap = nil, nil, nil
+		if point.X != nil && point.Y != nil {
+			entry.LastTap, entry.LastCompletedTap = &point, &point
+		}
 	}
 }
 
 func actionsBefore(actions []timedAction, incident time.Time, limit int) []precedingAction {
-	if limit < 1 || len(actions) == 0 {
+	if limit < 1 || len(actions) == 0 || incident.IsZero() {
 		return nil
 	}
 	selected := make([]timedAction, 0, len(actions))
 	for _, action := range actions {
-		if !incident.IsZero() && !action.at.IsZero() && action.at.After(incident) {
+		if action.at.IsZero() || action.at.After(incident) {
 			continue
 		}
 		selected = append(selected, action)
@@ -933,7 +1147,7 @@ func actionsBefore(actions []timedAction, incident time.Time, limit int) []prece
 	}
 	result := make([]precedingAction, 0, len(selected))
 	for _, action := range selected {
-		result = append(result, action.precedingAction)
+		result = append(result, action.atIncident(incident))
 	}
 	return result
 }

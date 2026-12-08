@@ -10,7 +10,7 @@ import (
 func TestApplyRelaunchExitCorrelationMarksForceStopWithinWindow(t *testing.T) {
 	started := time.Unix(100, 0).UTC()
 	windowStart := started.Add(5 * time.Second)
-	windows := []relaunchWindow{{Start: windowStart, End: windowStart.Add(3 * time.Second), Reason: "exploration"}}
+	windows := []RelaunchWindow{{Start: windowStart, End: windowStart.Add(3 * time.Second), Reason: "exploration"}}
 	result := diagnosticResult{
 		ExitRecords: []processExitRecord{{
 			ReasonCode: 10,
@@ -32,7 +32,7 @@ func TestApplyRelaunchExitCorrelationMarksForceStopWithinWindow(t *testing.T) {
 }
 
 func TestApplyRelaunchExitCorrelationKeepsUnknownSigkillAbnormal(t *testing.T) {
-	windows := []relaunchWindow{{Start: time.Unix(200, 0).UTC(), End: time.Unix(205, 0).UTC()}}
+	windows := []RelaunchWindow{{Start: time.Unix(200, 0).UTC(), End: time.Unix(205, 0).UTC()}}
 	result := diagnosticResult{
 		ExitRecords: []processExitRecord{{
 			ReasonCode: 2,

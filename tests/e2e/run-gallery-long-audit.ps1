@@ -1,6 +1,6 @@
 param(
-    [string]$Serial = 'R5CN30EQKNM',
-    [int]$AgentPort = 17912,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9._:-]+$')][string]$Serial,
+    [Parameter(Mandatory)][ValidateRange(1, 65535)][int]$AgentPort,
 	[ValidateRange(10, 240)][int]$TotalMinutes = 60,
 	[ValidateRange(5, 120)][int]$GoMinutes = 30,
 	[string]$TargetName = 'gallery',
@@ -13,7 +13,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'lib\device-validation-safety.ps1')
+. (Join-Path $PSScriptRoot 'lib\exploration-start.ps1')
 if ($GoMinutes -le 0 -or $GoMinutes -ge $TotalMinutes) { throw 'GoMinutes must be greater than zero and less than TotalMinutes so both engines execute' }
+$forwardPattern = '^' + [regex]::Escape($Serial) + "\s+tcp:$AgentPort\s+tcp:7912\s*$"
+$forwards = @(& adb forward --list)
+if ($LASTEXITCODE -ne 0 -or -not ($forwards -cmatch $forwardPattern)) {
+    throw "Local port $AgentPort must be forwarded to Agent port 7912 on device $Serial"
+}
 $galleryPackages = @(
     'com.miui.gallery',
     'com.sec.android.gallery3d',
@@ -42,6 +48,8 @@ if (-not $OutputRoot) {
 $OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
 $goRoot = Join-Path $OutputRoot 'go'
 $javaRoot = Join-Path $OutputRoot 'java'
+$ownedGo = $null
+$ownedJava = $null
 New-Item -ItemType Directory -Force $OutputRoot,$goRoot,$javaRoot | Out-Null
 
 function Save-Json([string]$Path, $Value, [int]$Depth = 20) {
@@ -90,9 +98,13 @@ function Pull-ExplorationArtifacts([string]$ArtifactDir, [string]$RunDir) {
     $missing = @($required | Where-Object { -not (Test-NonEmptyFile (Join-Path $sessionOutput $_)) })
     if ($missing.Count) { throw "Explorer artifact set is incomplete: $($missing -join ', ')" }
     $evidence = Get-Content -LiteralPath (Join-Path $sessionOutput 'evidence.json') -Raw | ConvertFrom-Json
-    if ($evidence.schemaVersion -ne 'xtest-nova-evidence/v1' -or @($evidence.errors).Count) { throw 'Explorer evidence index is invalid' }
+    if ($evidence.schemaVersion -ne 'xtest-nova-evidence/v1' -or $evidence.errors) { throw 'Explorer evidence index is invalid' }
+    $prefix = $ArtifactDir.TrimEnd('/') + '/'
     foreach ($item in @($evidence.items)) {
-        $path = Join-Path $sessionOutput (Split-Path $item.path -Leaf)
+        if (-not $item.path.StartsWith($prefix, [StringComparison]::Ordinal)) { throw "Unexpected Explorer evidence path: $($item.path)" }
+        $relative = $item.path.Substring($prefix.Length)
+        if ($relative -match '(^|/)\.\.(/|$)|[:\\]' -or [IO.Path]::IsPathRooted($relative)) { throw "Invalid Explorer evidence path: $relative" }
+        $path = Join-Path $sessionOutput $relative
         if (-not (Test-NonEmptyFile $path) -or (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $item.sha256) {
             throw "Explorer artifact hash mismatch: $($item.path)"
         }
@@ -126,8 +138,12 @@ function Pull-RunnerArtifacts([string]$ArtifactDir, [string]$RunDir) {
     return $sessionOutput
 }
 function Stop-Executions {
-    try { Stop-XTestOwnedExecution $base '/v1/exploration/sessions/current' $null 15 | Out-Null } catch {}
-    try { Stop-XTestOwnedExecution $base '/v1/monkey/runs/current' $null 15 | Out-Null } catch {}
+    if ($ownedGo) {
+        try { Stop-XTestOwnedExecution $base '/v1/exploration/sessions/current' $ownedGo 15 | Out-Null } catch {}
+    }
+    if ($ownedJava) {
+        try { Stop-XTestOwnedExecution $base '/v1/monkey/runs/current' $ownedJava 15 | Out-Null } catch {}
+    }
 }
 function Start-Target {
     & adb -s $Serial shell am force-stop $packageName | Out-Null
@@ -150,6 +166,10 @@ function Save-Screenshot([string]$Name) {
 }
 
 try {
+    foreach ($path in '/v1/exploration/sessions/current','/v1/monkey/runs/current') {
+        $existing = Get-API $path
+        if ($existing.running -or $existing.stopping -or $existing.finalizing) { throw "Device already has an active execution at $path" }
+    }
     $health = Get-API '/v1/health'
     $device = Get-API '/v1/device'
     $capabilities = Get-API '/v1/capabilities'
@@ -171,18 +191,17 @@ try {
     Save-Json (Join-Path $OutputRoot 'baseline.json') $baseline
     try { Save-Json (Join-Path $OutputRoot 'runtime-start.json') (Get-API '/v1/diagnostics/runtime') } catch {}
     Save-Screenshot 'start.png'
-    Stop-Executions
-
-    $goDeadline = $startedAt.AddMinutes($GoMinutes)
+    $goDeadline = $null
     $goRuns = [Collections.Generic.List[object]]::new()
     $goResults = [Collections.Generic.List[object]]::new()
     $goIndex = 0
-    while ([DateTime]::UtcNow -lt $goDeadline) {
+    while ($null -eq $goDeadline -or [DateTime]::UtcNow -lt $goDeadline) {
         $goIndex++
 		Start-Target
 		$requestId = "$targetSlug-long-go-$($startedAt.ToString('yyyyMMddHHmmss'))-$goIndex"
         $config = @{
             requestId = $requestId; package = $packageName; maxSteps = 10000; intervalMillis = 500
+            durationSeconds = if ($null -eq $goDeadline) { $GoMinutes * 60 } else { [Math]::Max(60, [int][Math]::Ceiling(($goDeadline - [DateTime]::UtcNow).TotalSeconds)) }
 			seed = $SeedBase + $goIndex; execute = $true; enableScroll = $true; enableBacktrack = $true
             recoverPopups = $true; maxBacktracks = 100
             inputStrategy = @{ casesPerField = 18; maxLength = 64 }
@@ -190,21 +209,30 @@ try {
             specialHandling = @{ mode='safe';consentPolicy='accept';permissionPolicy='allow';paywallPolicy='explore';adPolicy='dismiss';reviewPolicy='dismiss';onboardingPolicy='advance';maxAttempts=3 }
         }
         $state = Invoke-RestMethod -Uri "$base/v1/exploration/sessions" -Method Post -ContentType 'application/json' -Body ($config | ConvertTo-Json -Depth 8) -TimeoutSec 20
+        $ownedGo = $state
+        $start = Wait-XTestExplorationStart $base $state $requestId $packageName
+        if ($null -eq $goDeadline) {
+            $firstGoStartedAt = ([DateTimeOffset]$start.startedAt).UtcDateTime
+            $goDeadline = $firstGoStartedAt.AddMinutes($GoMinutes)
+        }
+        $runDir = Join-Path $goRoot ("run-{0:D2}" -f $goIndex)
+        New-Item -ItemType Directory -Force $runDir | Out-Null
+        Save-Json (Join-Path $runDir 'start.json') $start
         $nextProgress = [DateTime]::UtcNow
         do {
             Start-Sleep -Seconds 5
             $state = Get-API '/v1/exploration/sessions/current'
+            Assert-XTestExplorationIdentity $state $requestId $packageName $start.sessionId
             if ([DateTime]::UtcNow -ge $nextProgress) {
-                Write-Host ("PROGRESS phase=go run={0} elapsedMin={1:N1} steps={2} states={3} inputs={4} scrolls={5} cycles={6}" -f $goIndex,([DateTime]::UtcNow-$startedAt).TotalMinutes,$state.steps,$state.discoveredStates,$state.inputs,$state.scrolls,$state.cycleDetections)
+                Write-Host ("PROGRESS phase=go run={0} elapsedMin={1:N1} steps={2} states={3} inputs={4} scrolls={5} cycles={6}" -f $goIndex,([DateTime]::UtcNow-$firstGoStartedAt).TotalMinutes,$state.steps,$state.discoveredStates,$state.inputs,$state.scrolls,$state.cycleDetections)
                 $nextProgress = [DateTime]::UtcNow.AddSeconds(45)
             }
             if ([DateTime]::UtcNow -ge $goDeadline -and $state.running) {
-                $state = Stop-XTestOwnedExecution $base '/v1/exploration/sessions/current' $state 15
+                $state = Stop-XTestOwnedExecution $base '/v1/exploration/sessions/current' $ownedGo 15
             }
         } while ($state.running)
         $state = Wait-ExplorerFinalized
-        $runDir = Join-Path $goRoot ("run-{0:D2}" -f $goIndex)
-        New-Item -ItemType Directory -Force $runDir | Out-Null
+        Assert-XTestExplorationIdentity $state $requestId $packageName $start.sessionId
         Save-Json (Join-Path $runDir 'state.json') $state
         $steps = @(Get-API '/v1/exploration/steps')
         $graph = Get-API '/v1/exploration/graph'
@@ -232,7 +260,7 @@ try {
         $goRuns.Add($state)
     }
 
-    $totalDeadline = $startedAt.AddMinutes($TotalMinutes)
+    $totalDeadline = $firstGoStartedAt.AddMinutes($TotalMinutes)
     $javaRuns = [Collections.Generic.List[object]]::new()
     $javaResults = [Collections.Generic.List[object]]::new()
     $javaIndex = 0
@@ -241,22 +269,25 @@ try {
 		Start-Target
         $javaSeconds = [Math]::Max(60, [int](($totalDeadline - [DateTime]::UtcNow).TotalSeconds))
         $javaConfig = @{
+            engine = 'runner'; screenshotMode = 'session'
 			requestId = "$targetSlug-long-java-$($startedAt.ToString('yyyyMMddHHmmss'))-$javaIndex"
 			package = $packageName; durationSeconds = $javaSeconds; throttleMillis = 500; seed = $SeedBase + 99 + $javaIndex
             inputCasesPerField = 18; inputMaxLength = 64
             lowBatteryExit = $true; minBatteryPercent = 15
         }
         $javaState = Invoke-RestMethod -Uri "$base/v1/monkey/runs/current" -Method Post -ContentType 'application/json' -Body ($javaConfig | ConvertTo-Json -Depth 6) -TimeoutSec 20
+        $ownedJava = $javaState
         $nextProgress = [DateTime]::UtcNow
         do {
             Start-Sleep -Seconds 5
             $javaState = Get-API '/v1/monkey/runs/current'
+            if ($javaState.identity.sessionId -cne $ownedJava.identity.sessionId) { throw 'Runner session changed during acceptance' }
             if ([DateTime]::UtcNow -ge $nextProgress) {
                 Write-Host ("PROGRESS phase=java run={0} elapsedMin={1:N1} events={2} states={3} inputs={4} scrolls={5} cycles={6} fallback={7}" -f $javaIndex,([DateTime]::UtcNow-$startedAt).TotalMinutes,$javaState.events,$javaState.exploration.states,$javaState.exploration.inputs,$javaState.exploration.scrolls,$javaState.exploration.cycleDetections,$javaState.exploration.fallbackActions)
                 $nextProgress = [DateTime]::UtcNow.AddSeconds(45)
             }
             if ([DateTime]::UtcNow -ge $totalDeadline -and $javaState.running) {
-                $javaState = Stop-XTestOwnedExecution $base '/v1/monkey/runs/current' $javaState 15
+                $javaState = Stop-XTestOwnedExecution $base '/v1/monkey/runs/current' $ownedJava 15
             }
         } while ($javaState.running)
         $javaState = Wait-RunnerFinalized

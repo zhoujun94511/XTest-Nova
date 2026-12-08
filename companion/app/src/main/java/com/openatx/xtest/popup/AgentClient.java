@@ -18,20 +18,47 @@ final class AgentClient {
     private static final int MAX_RESPONSE_BYTES = 1024 * 1024;
     private static final String PRIMARY = "http://127.0.0.1:7912";
     private static final String COMPANION = "http://127.0.0.1:8912";
-    private static volatile String recordingSessionId = "";
-    private static volatile String recordingOwnerToken = "";
-    private static volatile String replaySessionId = "";
-    private static volatile String replayOwnerToken = "";
-    private static volatile String monkeySessionId = "";
-    private static volatile String monkeyOwnerToken = "";
-    private static volatile String performanceSessionId = "";
-    private static volatile String performanceOwnerToken = "";
+    private static final Object MONKEY_IDENTITY_LOCK = new Object();
+    private static long monkeyIdentityGeneration = 0L;
+    private static String monkeySessionId = "";
+    private static String monkeyOwnerToken = "";
+
+    static final class Session {
+        final String startResponse;
+        private final String path;
+        private final String id;
+        private final String ownerToken;
+
+        Session(String path, String response) throws IOException {
+            this.path = path;
+            startResponse = response;
+            String identity = object(response, "identity");
+            id = string(identity, "sessionId", "");
+            ownerToken = string(identity, "ownerToken", "");
+            if (id.isEmpty() || ownerToken.isEmpty()) throw new IOException("Agent session identity is missing");
+        }
+
+        String state() throws IOException {
+            String response = request(PRIMARY, "GET", path, null);
+            if (!id.equals(string(object(response, "identity"), "sessionId", ""))) {
+                throw new IOException("当前会话已变更");
+            }
+            return response;
+        }
+
+        void stop() throws IOException { request(PRIMARY, "DELETE", path, null, id, ownerToken); }
+
+        String update(String method, String suffix, String body) throws IOException {
+            return request(PRIMARY, method, path + suffix, body, id, ownerToken);
+        }
+    }
     static final class CaseEntry {
         final String id;
         final String name;
         final int actions;
         final String task;
-        CaseEntry(String id, String name, int actions, String task) { this.id = id; this.name = name; this.actions = actions; this.task = task == null ? "" : task; }
+        final String recordedAt;
+        CaseEntry(String id, String name, int actions, String task,String recordedAt) { this.recordedAt=recordedAt; this.id = id; this.name = name; this.actions = actions; this.task = task == null ? "" : task; }
     }
     static final class DraftEntry {
         final String id;
@@ -43,7 +70,7 @@ final class AgentClient {
 
     static String monkeyStart(String pkg, int minutes, int throttle, int minBattery, String allowActivities,
                               String blockActivities, String targetActivities, String blockedControls, String targetCases,
-                              String renderFallbackMode, String engine) throws IOException {
+                              String renderFallbackMode, String engine, MonkeyDraft draft) throws IOException {
         String mode = !allowActivities.trim().isEmpty() ? "allowlist" : (!blockActivities.trim().isEmpty() ? "blocklist" : "none");
         String activities = "allowlist".equals(mode) ? allowActivities : blockActivities;
         String selected = "runner".equals(engine) ? "runner" : "exploration";
@@ -57,28 +84,49 @@ final class AgentClient {
                 + ",\"renderFallbackMode\":\"" + escape(renderFallbackMode) + "\""
                 + ",\"targetActivities\":" + stringArray(targetActivities)
                 + ",\"controlBlacklist\":" + stringArray(blockedControls)
+                + ",\"stopOnScreenOff\":" + draft.stopOnScreenOff
+                + ",\"advancedGestures\":" + draft.advancedGestures
+                + ",\"handoffActivities\":" + stringArray(draft.handoffActivities)
+                + ",\"blockedRegions\":" + new JSONArray(draft.blockedRegions.values())
                 + ",\"targetCases\":" + targetCaseArray(targetCases) + "}");
-        rememberMonkeyIdentity(response);
+        rememberMonkeyIdentityFromStart(response);
         return response;
     }
+    static JSONArray controlChoices(String pkg) throws Exception {
+        return new JSONArray(request(PRIMARY,"GET","/v1/exploration/controls?package="+path(pkg),null));
+    }
     static String explorationState() throws IOException {
-        return request(PRIMARY, "GET", "/v1/exploration/sessions/current", null);
+        return request(PRIMARY, "GET", "/v1/exploration/sessions/current", null, "", "", 2500);
     }
     static String monkeyState() throws IOException {
-        String response = request(COMPANION, "GET", "/monkey", null);
-        rememberMonkeyIdentity(response);
+        long generation;
+        synchronized (MONKEY_IDENTITY_LOCK) {
+            generation = monkeyIdentityGeneration;
+        }
+        String response = request(COMPANION, "GET", "/monkey", null, "", "", 2500);
+        rememberMonkeyIdentityIfCurrent(response, generation);
         return response;
     }
     static String monkeyStop() throws IOException {
-        String response = request(COMPANION, "DELETE", "/monkey", null, monkeySessionId, monkeyOwnerToken, 120000);
-        monkeySessionId = "";
-        monkeyOwnerToken = "";
+        String sessionId;
+        String ownerToken;
+        synchronized (MONKEY_IDENTITY_LOCK) {
+            sessionId = monkeySessionId;
+            ownerToken = monkeyOwnerToken;
+        }
+        String response = request(COMPANION, "DELETE", "/monkey", null, sessionId, ownerToken, 120000);
+        synchronized (MONKEY_IDENTITY_LOCK) {
+            monkeyIdentityGeneration++;
+            if (sessionId.equals(monkeySessionId)) {
+                monkeySessionId = "";
+                monkeyOwnerToken = "";
+            }
+        }
         return response;
     }
-    static String performanceStart(String pkg) throws IOException {
+    static Session performanceStart(String pkg) throws IOException {
         String response = request(PRIMARY, "POST", "/v1/performance/sessions", "{\"package\":\"" + escape(pkg) + "\"}", "", "", 20000);
-        rememberPerformanceIdentity(response);
-        return response;
+        return new Session("/v1/performance/sessions/current", response);
     }
     static String startupMeasure(String pkg, String mode) throws IOException {
         return request(PRIMARY, "POST", "/v1/performance/startup",
@@ -100,17 +148,6 @@ final class AgentClient {
                 + "\nP95: " + p95
                 + (reason.isEmpty() ? "" : "\n" + reason)
                 + (path.isEmpty() ? "" : "\n文件: " + path);
-    }
-    static String performanceState() throws IOException {
-        String response = request(PRIMARY, "GET", "/v1/performance/sessions/current", null);
-        rememberPerformanceIdentity(response);
-        return response;
-    }
-    static String performanceStop() throws IOException {
-        String response = request(PRIMARY, "DELETE", "/v1/performance/sessions/current", null, performanceSessionId, performanceOwnerToken);
-        performanceSessionId = "";
-        performanceOwnerToken = "";
-        return response;
     }
     static String formatPerformance(String response) {
         try {
@@ -136,6 +173,8 @@ final class AgentClient {
             gpu = metricText(states, "gpu", gpu, "空闲");
             String current = battery.isNull("currentMa") ? "--" : String.format(Locale.US, "%.1f mA", battery.optDouble("currentMa", 0));
             current = metricText(states, "battery_current", current, "空闲");
+            double tempVal = battery.optDouble("temperatureC", Double.NaN);
+            String temperature = (battery.isNull("temperatureC") || Double.isNaN(tempVal)) ? "--" : String.format(Locale.US, "%.1f°C", tempVal);
             String networkState = metricState(states, "network");
             String rx = "failed".equals(networkState) ? "--（失败）" : formatBytes(network.optLong("rx", 0));
             String tx = "failed".equals(networkState) ? "--（失败）" : formatBytes(network.optLong("tx", 0));
@@ -153,7 +192,7 @@ final class AgentClient {
                     + "\nGPU: " + gpu
                     + "\n电流原值: " + current
                     + "\n电池: " + batteryStatus(battery.optString("status", "unknown")) + " " + battery.optInt("levelPercent", 0) + "%"
-                    + "\n温度: " + String.format(Locale.US, "%.1f°C", battery.optDouble("temperatureC", 0))
+                    + "\n温度: " + temperature
                     + "\n下行速率: " + rxRate
 					+ "\n上行速率: " + txRate
 					+ "\n累计接收: " + rx
@@ -190,29 +229,20 @@ final class AgentClient {
     }
     static void ensureForeground(String pkg) throws IOException {
         if (pkg == null || pkg.isEmpty()) throw new IOException("missing target package");
-        if (pkg.equals(foregroundPackage())) return;
-        try { launchApp(pkg); } catch (IOException ignored) { }
-        String current = "";
-        long deadline = System.currentTimeMillis() + 12000;
-        while (System.currentTimeMillis() < deadline) {
+        String current = foregroundPackage();
+        if (pkg.equals(current)) return;
+        launchApp(pkg);
+        long deadline = System.nanoTime() + 12_000_000_000L;
+        while (System.nanoTime() - deadline < 0) {
             current = foregroundPackage();
-            if (pkg.equals(current) || isPermissionController(current)) {
-                if (pkg.equals(current)) return;
-            }
+            if (pkg.equals(current)) return;
             try { Thread.sleep(250); }
             catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 throw new IOException("interrupted while waiting for foreground", interrupted);
             }
         }
-        if (isPermissionController(current)) return;
         throw new IOException("target package is not foreground: " + current);
-    }
-    static boolean isPermissionController(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return false;
-        String value = pkg.toLowerCase(Locale.US);
-        return value.contains("permissioncontroller") || value.contains("packageinstaller")
-                || "com.miui.securitycenter".equals(pkg) || "com.lbe.security.miui".equals(pkg);
     }
     static String packageFromCase(String caseJson, String fallback) {
         try {
@@ -221,14 +251,10 @@ final class AgentClient {
         } catch (Exception ignored) { }
         return fallback == null ? "" : fallback;
     }
-    static String recordingStart(String pkg, String task, String name, String excludedBoundsJson) throws IOException {
+    static Session recordingStart(String pkg, String task, String name, String excludedBoundsJson) throws IOException {
         String response = request(PRIMARY, "POST", "/v1/recordings", "{\"package\":\"" + escape(pkg) + "\",\"task\":\"" + escape(task) + "\",\"name\":\"" + escape(name)
                 + "\",\"excludedBounds\":" + excludedBoundsJson + "}");
-        rememberRecordingIdentity(response);
-        return response;
-    }
-    static String recordingExcludedBounds(String excludedBoundsJson) throws IOException {
-        return request(PRIMARY, "PUT", "/v1/recordings/current/excluded-bounds", excludedBoundsJson, recordingSessionId, recordingOwnerToken);
+        return new Session("/v1/recordings/current", response);
     }
     static String formatAgentError(Exception error) {
         String message = error == null || error.getMessage() == null ? "" : error.getMessage();
@@ -244,21 +270,9 @@ final class AgentClient {
         }
         return message.isEmpty() ? "启动失败" : message;
     }
-    static String recordingStop() throws IOException {
-        String response = request(PRIMARY, "DELETE", "/v1/recordings/current", null, recordingSessionId, recordingOwnerToken);
-        recordingSessionId = "";
-        recordingOwnerToken = "";
-        return response;
-    }
-    static String recordingState() throws IOException {
-        String response = request(PRIMARY, "GET", "/v1/recordings/current", null);
-        rememberRecordingIdentity(response);
-        return response;
-    }
-    static String recordingBack() throws IOException { return request(PRIMARY, "POST", "/v1/recordings/current/key", "{\"keyCode\":4}", recordingSessionId, recordingOwnerToken); }
-    static String recordingScreenshot() throws IOException { return request(PRIMARY, "POST", "/v1/recordings/current/assertions/screenshot", "{\"maxHashDistance\":16}", recordingSessionId, recordingOwnerToken); }
-    static String recordingText(String text) throws IOException { return request(PRIMARY, "POST", "/v1/recordings/current/text", "{\"text\":\"" + escape(text) + "\"}", recordingSessionId, recordingOwnerToken); }
-    static String recordingFocusedText() throws IOException { return request(PRIMARY, "POST", "/v1/recordings/current/focused-text", "{}", recordingSessionId, recordingOwnerToken); }
+    static String recordingBack(Session session) throws IOException { return session.update("POST", "/key", "{\"keyCode\":4}"); }
+    static String recordingScreenshot(Session session) throws IOException { return session.update("POST", "/assertions/screenshot", "{\"maxHashDistance\":16}"); }
+    static String recordingFocusedText(Session session) throws IOException { return session.update("POST", "/focused-text", "{}"); }
     static List<CaseEntry> recordingCases(String pkg) throws IOException {
         String response = request(PRIMARY, "GET", "/v1/recordings?package=" + path(pkg), null);
         List<CaseEntry> result = new ArrayList<>();
@@ -266,7 +280,7 @@ final class AgentClient {
             JSONArray values = new JSONObject(response).getJSONArray("cases");
             for (int index = 0; index < values.length(); index++) {
                 JSONObject value = values.getJSONObject(index);
-                result.add(new CaseEntry(value.getString("id"), value.getString("name"), value.optInt("actions", 0), value.optString("task", "")));
+                result.add(new CaseEntry(value.getString("id"), value.getString("name"), value.optInt("actions", 0), value.optString("task", ""),value.optString("recordedAt","")));
             }
         } catch (Exception error) {
             throw new IOException("Agent returned invalid recording list JSON", error);
@@ -296,13 +310,19 @@ final class AgentClient {
     static String recordingDraftFinalize(String id) throws IOException {
         return request(PRIMARY, "POST", "/v1/recordings/drafts/" + path(id) + "/finalize", "{}");
     }
-    static String replayStart(String caseJson) throws IOException {
-        return replayStart(caseJson, 1);
+    static String reviseStep(String id,String fingerprint,int index,JSONObject action,boolean insertBefore) throws Exception {
+        JSONObject change = new JSONObject().put("fingerprint",fingerprint).put("index",index).put("action",action).put("insertBefore",insertBefore);
+        return request(PRIMARY,"POST","/v1/recordings/cases/"+path(id)+"/revise",change.toString());
     }
-    static String replayStart(String caseJson, int loops) throws IOException {
-        String response = request(PRIMARY, "POST", "/v1/replays", "{\"execute\":true,\"speed\":1,\"loops\":" + loops + ",\"case\":" + caseJson + "}");
-        rememberReplayIdentity(response);
-        return response;
+    static JSONObject latestReplay(String id) throws Exception {
+        return new JSONObject(request(PRIMARY,"GET","/v1/recordings/cases/"+path(id)+"/result",null)).optJSONObject("result");
+    }
+    static Session replayStart(String caseJson, int loops) throws IOException {
+        return replayStart(caseJson,loops,0,0,false);
+    }
+    static Session replayStart(String caseJson,int loops,int first,int end,boolean performance) throws IOException {
+        String response = request(PRIMARY, "POST", "/v1/replays", "{\"execute\":true,\"speed\":1,\"loops\":" + loops + ",\"resumeFrom\":" + first + ",\"endBefore\":" + end + ",\"collectPerformance\":" + performance + ",\"case\":" + caseJson + "}");
+        return new Session("/v1/replays/current", response);
     }
     static String formatReplayProgress(String response) {
         int cycle = (int) integer(response, "cycle", 1);
@@ -310,17 +330,6 @@ final class AgentClient {
         if (loops < 0) return "循环中 · 第 " + cycle + " 轮";
         if (loops > 1) return "第 " + cycle + "/" + loops + " 轮";
         return "";
-    }
-    static String replayState() throws IOException {
-        String response = request(PRIMARY, "GET", "/v1/replays/current", null);
-        rememberReplayIdentity(response);
-        return response;
-    }
-    static String replayStop() throws IOException {
-        String response = request(PRIMARY, "DELETE", "/v1/replays/current", null, replaySessionId, replayOwnerToken);
-        replaySessionId = "";
-        replayOwnerToken = "";
-        return response;
     }
     static boolean isRunning(String response) { return booleanValue(response, "running", false); }
     static boolean isCompleted(String response) { return "completed".equals(string(response, "stopReason", "")); }
@@ -419,28 +428,28 @@ final class AgentClient {
         } finally { connection.disconnect(); }
     }
 
-    private static void rememberRecordingIdentity(String response) {
+    private static void rememberMonkeyIdentityFromStart(String response) {
         String identity = object(response, "identity");
-        recordingSessionId = string(identity, "sessionId", recordingSessionId);
-        recordingOwnerToken = string(identity, "ownerToken", recordingOwnerToken);
+        String sessionId = string(identity, "sessionId", "");
+        String ownerToken = string(identity, "ownerToken", "");
+        synchronized (MONKEY_IDENTITY_LOCK) {
+            monkeyIdentityGeneration++;
+            if (!sessionId.isEmpty()) monkeySessionId = sessionId;
+            if (!ownerToken.isEmpty()) monkeyOwnerToken = ownerToken;
+        }
     }
 
-    private static void rememberReplayIdentity(String response) {
+    private static void rememberMonkeyIdentityIfCurrent(String response, long expectedGeneration) {
+        if (!isRunning(response)) return;
         String identity = object(response, "identity");
-        replaySessionId = string(identity, "sessionId", replaySessionId);
-        replayOwnerToken = string(identity, "ownerToken", replayOwnerToken);
-    }
-
-    private static void rememberMonkeyIdentity(String response) {
-        String identity = object(response, "identity");
-        monkeySessionId = string(identity, "sessionId", monkeySessionId);
-        monkeyOwnerToken = string(identity, "ownerToken", monkeyOwnerToken);
-    }
-
-    private static void rememberPerformanceIdentity(String response) {
-        String identity = object(response, "identity");
-        performanceSessionId = string(identity, "sessionId", performanceSessionId);
-        performanceOwnerToken = string(identity, "ownerToken", performanceOwnerToken);
+        String sessionId = string(identity, "sessionId", "");
+        String ownerToken = string(identity, "ownerToken", "");
+        if (sessionId.isEmpty() && ownerToken.isEmpty()) return;
+        synchronized (MONKEY_IDENTITY_LOCK) {
+            if (monkeyIdentityGeneration != expectedGeneration) return;
+            if (!sessionId.isEmpty()) monkeySessionId = sessionId;
+            if (!ownerToken.isEmpty()) monkeyOwnerToken = ownerToken;
+        }
     }
 
     private static String path(String value) throws IOException { return URLEncoder.encode(value, "UTF-8").replace("+", "%20"); }
@@ -473,5 +482,24 @@ final class AgentClient {
         }
         return result.append(']').toString();
     }
-    static String escape(String value) { return value.replace("\\", "\\\\").replace("\"", "\\\""); }
+    static String escape(String value) {
+        if (value == null || value.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(value.length() + 8);
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '\\': out.append("\\\\"); break;
+                case '"': out.append("\\\""); break;
+                case '\n': out.append("\\n"); break;
+                case '\r': out.append("\\r"); break;
+                case '\t': out.append("\\t"); break;
+                case '\b': out.append("\\b"); break;
+                case '\f': out.append("\\f"); break;
+                default:
+                    if (c < 0x20) out.append(String.format(Locale.US, "\\u%04x", (int) c));
+                    else out.append(c);
+            }
+        }
+        return out.toString();
+    }
 }

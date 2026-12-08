@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/perflog"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/platform"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/scrcpy"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/touchreader"
 )
 
@@ -96,37 +98,47 @@ type RecordingManifest struct {
 }
 
 type ReplayConfig struct {
-	RequestID       string             `json:"requestId,omitempty"`
-	Execute         bool               `json:"execute"`
-	Speed           float64            `json:"speed,omitempty"`
-	Case            Case               `json:"case"`
-	ResumeFrom      int                `json:"resumeFrom,omitempty"`
-	CaseFingerprint string             `json:"caseFingerprint,omitempty"`
-	Loops           int                `json:"loops,omitempty"`
-	HostOwner       execution.Identity `json:"-"`
+	ScreenOff          func(context.Context) bool                  `json:"-"`
+	CheckInput         func(context.Context, [][4]int, bool) error `json:"-"`
+	RequestID          string                                      `json:"requestId,omitempty"`
+	Execute            bool                                        `json:"execute"`
+	Speed              float64                                     `json:"speed,omitempty"`
+	Case               Case                                        `json:"case"`
+	ResumeFrom         int                                         `json:"resumeFrom,omitempty"`
+	EndBefore          int                                         `json:"endBefore,omitempty"`
+	CollectPerformance bool                                        `json:"collectPerformance,omitempty"`
+	StrictTarget       bool                                        `json:"-"`
+	CaseFingerprint    string                                      `json:"caseFingerprint,omitempty"`
+	Loops              int                                         `json:"loops,omitempty"`
+	HostOwner          execution.Identity                          `json:"-"`
 }
 
 type ReplayState struct {
-	RequestID         string             `json:"requestId,omitempty"`
-	Identity          execution.Identity `json:"identity"`
-	CaseFingerprint   string             `json:"caseFingerprint,omitempty"`
-	Running           bool               `json:"running"`
-	Stopping          bool               `json:"stopping,omitempty"`
-	Finalizing        bool               `json:"finalizing,omitempty"`
-	Package           string             `json:"package,omitempty"`
-	StartedAt         *time.Time         `json:"startedAt,omitempty"`
-	EndedAt           *time.Time         `json:"endedAt,omitempty"`
-	Actions           int                `json:"actions"`
-	Completed         int                `json:"completedActions"`
-	ResumeFrom        int                `json:"resumeFrom,omitempty"`
-	Cycle             int                `json:"cycle,omitempty"`
-	Loops             int                `json:"loops,omitempty"`
-	StopReason        string             `json:"stopReason,omitempty"`
-	Error             string             `json:"error,omitempty"`
-	ArtifactDir       string             `json:"artifactDir,omitempty"`
-	EvidenceIndexPath string             `json:"evidenceIndexPath,omitempty"`
-	Verdict           string             `json:"verdict,omitempty"`
-	VerdictReason     string             `json:"verdictReason,omitempty"`
+	IncidentResult     *IncidentCheckResult `json:"incidentResult,omitempty"`
+	EndBefore          int                  `json:"endBefore,omitempty"`
+	PerformancePath    string               `json:"performancePath,omitempty"`
+	PerformanceSummary *perflog.Summary     `json:"performanceSummary,omitempty"`
+	PerformanceError   string               `json:"performanceError,omitempty"`
+	RequestID          string               `json:"requestId,omitempty"`
+	Identity           execution.Identity   `json:"identity"`
+	CaseFingerprint    string               `json:"caseFingerprint,omitempty"`
+	Running            bool                 `json:"running"`
+	Stopping           bool                 `json:"stopping,omitempty"`
+	Finalizing         bool                 `json:"finalizing,omitempty"`
+	Package            string               `json:"package,omitempty"`
+	StartedAt          *time.Time           `json:"startedAt,omitempty"`
+	EndedAt            *time.Time           `json:"endedAt,omitempty"`
+	Actions            int                  `json:"actions"`
+	Completed          int                  `json:"completedActions"`
+	ResumeFrom         int                  `json:"resumeFrom,omitempty"`
+	Cycle              int                  `json:"cycle,omitempty"`
+	Loops              int                  `json:"loops,omitempty"`
+	StopReason         string               `json:"stopReason,omitempty"`
+	Error              string               `json:"error,omitempty"`
+	ArtifactDir        string               `json:"artifactDir,omitempty"`
+	EvidenceIndexPath  string               `json:"evidenceIndexPath,omitempty"`
+	Verdict            string               `json:"verdict,omitempty"`
+	VerdictReason      string               `json:"verdictReason,omitempty"`
 }
 
 type CaseSummary struct {
@@ -149,37 +161,42 @@ type DraftSummary struct {
 }
 
 type Manager struct {
-	root                 string
-	capture              CaptureSource
-	foreground           ForegroundSource
-	executor             platform.Executor
-	controller           ControlInjector
-	screenshot           ScreenshotSource
-	hierarchy            HierarchySource
-	mu                   sync.Mutex
-	recording            RecordingState
-	replay               ReplayState
-	current              Case
-	normalizer           *Normalizer
-	recordCancel         context.CancelFunc
-	recordDone           chan struct{}
-	recordFinalizeDone   chan struct{}
-	recordFinalizeErr    error
-	recordPersisting     bool
-	recordGeneration     uint64
-	excluded             *Bounds
-	replayCancel         context.CancelFunc
-	replayDone           chan struct{}
-	coordinator          *execution.Coordinator
-	recordIdentity       execution.Identity
-	replayIdentity       execution.Identity
-	replayReceipts       *execution.ReceiptStore
-	replayHasAssertions  bool
-	draftPath            string
-	recordingAssets      map[string][]byte
-	pendingTargets       map[int]*ActionTarget
-	persistRecordingHook func(recordingSnapshot) (recordingResult, error)
-	persistReplayHook    func(execution.Identity) error
+	perfCollector         perflog.Collector
+	replayPerf            *perflog.Manager
+	replayPerfTemp        string
+	root                  string
+	capture               CaptureSource
+	foreground            ForegroundSource
+	executor              platform.Executor
+	controller            ControlInjector
+	screenshot            ScreenshotSource
+	hierarchy             HierarchySource
+	mu                    sync.Mutex
+	recording             RecordingState
+	replay                ReplayState
+	current               Case
+	normalizer            *Normalizer
+	recordCancel          context.CancelFunc
+	recordDone            chan struct{}
+	recordFinalizeDone    chan struct{}
+	recordFinalizeErr     error
+	recordPersisting      bool
+	recordGeneration      uint64
+	recordRotation        int
+	excluded              *Bounds
+	replayCancel          context.CancelFunc
+	replayDone            chan struct{}
+	coordinator           *execution.Coordinator
+	recordIdentity        execution.Identity
+	replayIdentity        execution.Identity
+	replayReceipts        *execution.ReceiptStore
+	replayPassedAssertion bool
+	startMu               sync.Mutex
+	draftPath             string
+	recordingAssets       map[string][]byte
+	pendingTargets        map[int]*ActionTarget
+	persistRecordingHook  func(recordingSnapshot) (recordingResult, error)
+	persistReplayHook     func(execution.Identity) error
 }
 
 type recordingSnapshot struct {
@@ -204,6 +221,12 @@ func New(root string, capture CaptureSource, foreground ForegroundSource, execut
 	return manager
 }
 
+func (m *Manager) SetPerformanceCollector(c perflog.Collector) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.perfCollector = c
+}
+
 func (m *Manager) SetExecutionCoordinator(value *execution.Coordinator) {
 	m.mu.Lock()
 	m.coordinator = value
@@ -211,8 +234,10 @@ func (m *Manager) SetExecutionCoordinator(value *execution.Coordinator) {
 }
 
 func (m *Manager) StartRecording(ctx context.Context, config RecordingConfig) (RecordingState, error) {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
 	config.Package, config.Task, config.Name = strings.TrimSpace(config.Package), strings.TrimSpace(config.Task), strings.TrimSpace(config.Name)
-	if !packagePattern.MatchString(config.Package) || !validLabel(config.Name) || (config.Task != "" && !validLabel(config.Task)) {
+	if !sessionpolicy.ValidPackage(config.Package) || !validLabel(config.Name) || (config.Task != "" && !validLabel(config.Task)) {
 		return m.RecordingState(), errors.New("invalid recording package or name")
 	}
 	if config.RequestID != "" && !requestPattern.MatchString(config.RequestID) {
@@ -231,7 +256,7 @@ func (m *Manager) StartRecording(ctx context.Context, config RecordingConfig) (R
 		}
 		return m.RecordingState(), fmt.Errorf("target package is not foreground: %s", foreground)
 	}
-	width, height, err := m.displaySize(ctx)
+	width, height, rotation, err := m.displayGeometry(ctx)
 	if err != nil {
 		return m.RecordingState(), err
 	}
@@ -255,7 +280,9 @@ func (m *Manager) StartRecording(ctx context.Context, config RecordingConfig) (R
 		}
 	}
 	now := time.Now().UTC()
+	m.recordRotation = rotation
 	m.current = Case{SchemaVersion: SchemaVersion, Task: config.Task, Name: config.Name, Package: config.Package, RecordedAt: now, RecordedWidth: width, RecordedHeight: height, Actions: []Action{}}
+	m.current.Display = &RecordedDisplay{CoordinateSpace: displayCoordinates, Rotation: rotation}
 	draftDirectory := filepath.Join(m.root, config.Package, "Replay", ".drafts", config.RequestID)
 	if err = os.MkdirAll(draftDirectory, 0o755); err != nil {
 		if m.coordinator != nil {
@@ -285,7 +312,24 @@ func (m *Manager) StartRecording(ctx context.Context, config RecordingConfig) (R
 	generation := m.recordGeneration
 	done := m.recordDone
 	go func() {
+		var displayErr error
 		err := m.capture.Capture(captureContext, func(at time.Time, event touchreader.Event) {
+			if captureContext.Err() != nil {
+				return
+			}
+			if event.Operation == "d" || event.Operation == "u" {
+				value, readErr := m.displayRotation(captureContext)
+				if readErr != nil || value != rotation {
+					if captureContext.Err() == nil {
+						displayErr = readErr
+						if displayErr == nil {
+							displayErr = fmt.Errorf("display orientation changed during recording: %d to %d", rotation, value)
+						}
+						cancel()
+					}
+					return
+				}
+			}
 			m.captureEvent(generation, at, event)
 		})
 		m.mu.Lock()
@@ -294,7 +338,9 @@ func (m *Manager) StartRecording(ctx context.Context, config RecordingConfig) (R
 			close(done)
 			return
 		}
-		if err != nil && !errors.Is(err, context.Canceled) && captureContext.Err() == nil {
+		if displayErr != nil {
+			m.recording.Error = displayErr.Error()
+		} else if err != nil && !errors.Is(err, context.Canceled) && captureContext.Err() == nil {
 			m.recording.Error = err.Error()
 		}
 		m.recording.Running = false
@@ -393,6 +439,8 @@ func (m *Manager) CurrentCase() Case        { m.mu.Lock(); defer m.mu.Unlock(); 
 func (m *Manager) ReplayState() ReplayState { m.mu.Lock(); defer m.mu.Unlock(); return m.replay }
 
 func (m *Manager) StartReplay(ctx context.Context, config ReplayConfig) (ReplayState, error) {
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
 	if !config.Execute {
 		return m.ReplayState(), errors.New("execute=true is required")
 	}
@@ -412,6 +460,15 @@ func (m *Manager) StartReplay(ctx context.Context, config ReplayConfig) (ReplayS
 		return m.ReplayState(), errors.New("loops must be -1 or 1 through 50")
 	}
 	config.Case = cloneCase(config.Case)
+	if config.Case.Incident != nil {
+		if config.Speed != 1 || config.Loops != 1 || config.ResumeFrom != 0 || config.EndBefore != 0 {
+			return m.ReplayState(), errors.New("incident verification requires one complete replay at recorded speed")
+		}
+		if _, ok := m.foreground.(activitySource); !ok || m.hierarchy == nil {
+			return m.ReplayState(), errors.New("incident verification requires Activity and hierarchy observations")
+		}
+		config.StrictTarget = true
+	}
 	caseFingerprint, fingerprintErr := config.Case.Fingerprint()
 	if fingerprintErr != nil {
 		return m.ReplayState(), fingerprintErr
@@ -426,7 +483,20 @@ func (m *Manager) StartReplay(ctx context.Context, config ReplayConfig) (ReplayS
 	if config.ResumeFrom < 0 || config.ResumeFrom > len(config.Case.Actions) {
 		return m.ReplayState(), errors.New("resumeFrom is outside the action range")
 	}
-	for _, action := range config.Case.Actions[config.ResumeFrom:] {
+	end := len(config.Case.Actions)
+	if config.EndBefore != 0 {
+		if config.EndBefore <= config.ResumeFrom || config.EndBefore > end {
+			return m.ReplayState(), errors.New("invalid replay range")
+		}
+		end = config.EndBefore
+	}
+	first := config.ResumeFrom
+	if config.Loops != 1 && config.EndBefore == 0 {
+		first = 0
+	}
+	needsCoordinates := false
+	for _, action := range config.Case.Actions[first:end] {
+		needsCoordinates = needsCoordinates || action.usesCoordinates()
 		if (action.Type == "text" || action.Type == "multi_touch") && m.controller == nil {
 			return m.ReplayState(), errors.New("scrcpy control unavailable")
 		}
@@ -434,17 +504,10 @@ func (m *Manager) StartReplay(ctx context.Context, config ReplayConfig) (ReplayS
 			return m.ReplayState(), errors.New("screenshot source unavailable")
 		}
 	}
-	if config.Case.RecordedWidth > 0 {
-		width, height, sizeErr := m.displaySize(ctx)
-		if sizeErr != nil {
-			return m.ReplayState(), sizeErr
-		}
-		if err := compatibleDisplay(config.Case.RecordedWidth, config.Case.RecordedHeight, width, height); err != nil {
+	if needsCoordinates {
+		if _, _, err := m.replayDisplay(ctx, config.Case); err != nil {
 			return m.ReplayState(), err
 		}
-	}
-	if err := m.ensureReplayForeground(ctx, config.Case.Package); err != nil {
-		return m.ReplayState(), err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -474,18 +537,26 @@ func (m *Manager) StartReplay(ctx context.Context, config ReplayConfig) (ReplayS
 			return m.replay, err
 		}
 	}
+	// Permission prompts may inject a tap. Reserve input before this preflight,
+	// but let observers query the previous state during the bounded wait.
+	coordinator := m.coordinator
+	m.mu.Unlock()
+	foregroundErr := m.ensureReplayForeground(ctx, config.Case.Package)
+	m.mu.Lock()
+	if foregroundErr != nil {
+		if coordinator != nil {
+			coordinator.Release(identity)
+		}
+		return m.replay, foregroundErr
+	}
+	m.replayPerf = nil
+	m.replayPerfTemp = ""
 	now := time.Now().UTC()
 	replayContext, cancel := context.WithCancel(context.Background())
-	m.replay = ReplayState{RequestID: config.RequestID, Identity: identity, CaseFingerprint: caseFingerprint, Running: true, Package: config.Case.Package, StartedAt: &now, Actions: len(config.Case.Actions), Completed: config.ResumeFrom, ResumeFrom: config.ResumeFrom, Cycle: 1, Loops: config.Loops}
+	m.replay = ReplayState{RequestID: config.RequestID, Identity: identity, CaseFingerprint: caseFingerprint, Running: true, Package: config.Case.Package, StartedAt: &now, Actions: len(config.Case.Actions), Completed: config.ResumeFrom, ResumeFrom: config.ResumeFrom, EndBefore: config.EndBefore, Cycle: 1, Loops: config.Loops}
 	m.replayIdentity = identity
 	m.replayReceipts = execution.NewReceiptStore()
-	m.replayHasAssertions = false
-	for _, replayAction := range config.Case.Actions {
-		if replayAction.Type == "assert_screenshot" {
-			m.replayHasAssertions = true
-			break
-		}
-	}
+	m.replayPassedAssertion = false
 	m.replayCancel, m.replayDone = cancel, make(chan struct{})
 	done := m.replayDone
 	go m.runReplay(replayContext, config, done)
@@ -494,7 +565,12 @@ func (m *Manager) StartReplay(ctx context.Context, config ReplayConfig) (ReplayS
 
 func (m *Manager) StopReplay(ctx context.Context) (ReplayState, error) {
 	m.mu.Lock()
+	return m.stopReplayLocked(ctx, execution.Identity{})
+}
+
+func (m *Manager) stopReplayLocked(ctx context.Context, expected execution.Identity) (ReplayState, error) {
 	cancel, done := m.replayCancel, m.replayDone
+	state := m.replay
 	if m.replay.Running {
 		m.replay.Stopping = true
 	}
@@ -502,27 +578,33 @@ func (m *Manager) StopReplay(ctx context.Context) (ReplayState, error) {
 	if cancel != nil {
 		cancel()
 	}
+	var stopErr error
 	if done != nil {
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return m.ReplayState(), ctx.Err()
+			stopErr = ctx.Err()
 		case <-time.After(3 * time.Second):
-			return m.ReplayState(), fmt.Errorf("replay stop timed out: %w", context.DeadlineExceeded)
+			stopErr = fmt.Errorf("replay stop timed out: %w", context.DeadlineExceeded)
 		}
 	}
-	return m.ReplayState(), nil
+	current := m.ReplayState()
+	if expected.SessionID != "" && current.Identity.SessionID != expected.SessionID {
+		return state, execution.ErrOwnerMismatch
+	}
+	return current, stopErr
 }
 
 func (m *Manager) StopReplayOwned(ctx context.Context, sessionID, ownerToken string) (ReplayState, error) {
 	m.mu.Lock()
 	identity, coordinator := m.replayIdentity, m.coordinator
 	active := m.replay.Running || m.replay.Stopping || m.replay.Finalizing
-	m.mu.Unlock()
 	if err := validateExecutionOwner(identity, coordinator, active, sessionID, ownerToken); err != nil {
-		return m.ReplayState(), err
+		state := m.replay
+		m.mu.Unlock()
+		return state, err
 	}
-	return m.StopReplay(ctx)
+	return m.stopReplayLocked(ctx, identity)
 }
 
 func validateExecutionOwner(identity execution.Identity, coordinator *execution.Coordinator, running bool, sessionID, ownerToken string) error {
@@ -552,6 +634,7 @@ func (m *Manager) finishReplay(reason string, err error) {
 	m.replayCancel = nil
 	identity, coordinator, persistHook := m.replayIdentity, m.coordinator, m.persistReplayHook
 	m.mu.Unlock()
+	m.stopReplayPerf()
 	var persistErr error
 	if persistHook != nil {
 		persistErr = persistHook(identity)
@@ -565,6 +648,9 @@ func (m *Manager) finishReplay(reason string, err error) {
 		m.replay.VerdictReason = "replay artifacts could not be persisted"
 	}
 	m.mu.Unlock()
+	if m.replayPerfTemp != "" {
+		_ = os.RemoveAll(m.replayPerfTemp)
+	}
 	if coordinator != nil {
 		coordinator.Release(identity)
 	}

@@ -87,6 +87,7 @@
     autoPopup: '悬浮窗服务', minitouch: '触控注入', uiautomator: '控件树服务', scrcpy: '屏幕控制', screenRecord: '屏幕录制',
     explorationSession: '遍历会话', runnerSession: '遍历会话', companion: '悬浮窗应用',
     running: '运行状态', events: '事件数', crashCount: 'Crash 数量', anrCount: 'ANR 数量', nativeCrashCount: 'Native Crash 数量',
+    'exploration.states': '发现状态', 'exploration.edges': '状态连线', 'exploration.taps': '点击次数', 'exploration.scrolls': '滚动次数',
     diagnosticsComplete: '诊断采集完成', steps: '执行步骤', discoveredStates: '发现状态', discoveredEdges: '状态连线', activityCovered: '覆盖页面',
     effectiveActions: '有效动作', ineffectiveActions: '无效动作', externalActions: '跨应用动作', staleActions: '过期动作', cycleDetections: '循环识别',
     package: '应用包名', rows: '数据行数', path: '产物路径', error: '错误', name: '名称', actions: '动作数',

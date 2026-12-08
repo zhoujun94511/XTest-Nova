@@ -17,28 +17,53 @@ import (
 )
 
 type Manager struct {
-	executor       platform.Executor
-	timeout        time.Duration
-	providers      []HierarchyProvider
-	baseProviders  []HierarchyProvider
-	shadowProvider HierarchyProvider
-	shadowSlot     chan struct{}
-	novaMode       string
-	novaAddress    string
-	legacyEnabled  bool
-	ownedPackage   string
-	metricsMu      sync.RWMutex
-	metrics        HierarchyDiagnostics
-	mu             sync.Mutex
-	captureMu      sync.Mutex
-	hierarchyMu    sync.Mutex
-	commandContext context.CancelFunc
-	running        bool
-	owned          bool
-	idleTimeout    time.Duration
-	idleTimer             *time.Timer
-	generation            uint64
-	systemDumpUnreliable  bool
+	executor             platform.Executor
+	timeout              time.Duration
+	providers            []HierarchyProvider
+	baseProviders        []HierarchyProvider
+	shadowProvider       HierarchyProvider
+	shadowSlot           chan struct{}
+	novaMode                 string
+	novaAddress              string
+	novaToken                string
+	lexiconPath              string
+	novaActionUnsupportedGen uint64
+	novaVisionUnsupportedGen uint64
+	legacyEnabled        bool
+	ownedPackage         string
+	metricsMu            sync.RWMutex
+	metrics              HierarchyDiagnostics
+	mu                   sync.Mutex
+	captureSlot          chan struct{}
+	lifecycleMu          sync.Mutex
+	hierarchyMu          sync.Mutex
+	commandContext       context.CancelFunc
+	running              bool
+	owned                bool
+	idleTimeout          time.Duration
+	idleTimer            *time.Timer
+	generation           uint64
+	systemDumpUnreliable bool
+	novaRetryAfter       time.Time
+	bridgeRetry          bridgeBackoff
+}
+
+type bridgeBackoff struct {
+	retryAt time.Time
+	delay   time.Duration
+}
+
+func (b *bridgeBackoff) failed(now time.Time) {
+	// Allow one immediate reacquisition, then space attempts across requests.
+	b.retryAt = now.Add(b.delay)
+	b.delay = min(8*time.Second, max(time.Second, 2*b.delay))
+}
+
+func (b *bridgeBackoff) pending(now time.Time) error {
+	if remaining := b.retryAt.Sub(now); remaining > 0 {
+		return fmt.Errorf("%w (next acquisition in %s)", ErrUiAutomationDisconnected, remaining.Round(time.Millisecond))
+	}
+	return nil
 }
 
 const (
@@ -61,7 +86,7 @@ func New(executor platform.Executor, timeout time.Duration, legacy ...bool) *Man
 
 func NewWithProviders(executor platform.Executor, timeout time.Duration, providers ...HierarchyProvider) *Manager {
 	base := append([]HierarchyProvider(nil), providers...)
-	return &Manager{executor: executor, timeout: timeout, providers: append([]HierarchyProvider(nil), base...), baseProviders: base, shadowSlot: make(chan struct{}, 1), novaMode: "system", novaAddress: "127.0.0.1:9009", idleTimeout: 3 * time.Hour, metrics: HierarchyDiagnostics{Providers: map[string]ProviderMetrics{}}}
+	return &Manager{executor: executor, timeout: timeout, providers: append([]HierarchyProvider(nil), base...), baseProviders: base, shadowSlot: make(chan struct{}, 1), captureSlot: make(chan struct{}, 1), novaMode: "system", novaAddress: "127.0.0.1:9009", idleTimeout: 3 * time.Hour, metrics: HierarchyDiagnostics{Providers: map[string]ProviderMetrics{}}}
 }
 
 type ProviderMetrics struct {
@@ -126,6 +151,8 @@ func (m *Manager) ConfigureNova(mode, address string) error {
 	if ip == nil || !ip.IsLoopback() {
 		return fmt.Errorf("nova UiAutomator address must use a loopback IP")
 	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.running {
@@ -134,6 +161,12 @@ func (m *Manager) ConfigureNova(mode, address string) error {
 	m.novaMode = mode
 	m.novaAddress = address
 	return nil
+}
+
+func (m *Manager) SetLexiconPath(path string) {
+	m.mu.Lock()
+	m.lexiconPath = strings.TrimSpace(path)
+	m.mu.Unlock()
 }
 
 func (m *Manager) hierarchyDiagnostics() HierarchyDiagnostics {
@@ -168,26 +201,80 @@ func (m *Manager) Screenshot(ctx context.Context) ([]byte, error) {
 	return data, nil
 }
 func (m *Manager) Hierarchy(ctx context.Context) (string, error) {
-	m.captureMu.Lock()
-	defer m.captureMu.Unlock()
-	// Dump and Nova instrumentation must not be bound to the HTTP request
-	// context. CommandContext treats cancel as SIGKILL; Monkey used to abort
-	// /v1/hierarchy/raw in 5s and kill a still-running platform dump.
-	work, cancel := m.dumpContext()
+	return m.capture(false, ctx)
+}
+
+// HierarchyCancelable lets lifecycle-owned polling abandon a queued capture.
+// An already-started capture still runs to its bounded device timeout.
+func (m *Manager) HierarchyCancelable(ctx context.Context) (string, error) {
+	return m.capture(true, ctx)
+}
+
+// CheckHierarchyReady exercises the configured provider chain before a new exploration session.
+func (m *Manager) CheckHierarchyReady(ctx context.Context) error {
+	_, err := m.HierarchyCancelable(ctx)
+	return err
+}
+
+func (m *Manager) capture(honorContext bool, ctx context.Context) (string, error) {
+	if !honorContext {
+		m.captureSlot <- struct{}{}
+	} else {
+		select {
+		case m.captureSlot <- struct{}{}:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	if honorContext && ctx.Err() != nil {
+		<-m.captureSlot
+		return "", ctx.Err()
+	}
+	type result struct {
+		xml string
+		err error
+	}
+	finished := make(chan result, 1)
+	// Keep a started dump alive for its own bounded lifetime. Canceling the
+	// caller's wait must not kill the Android UIAutomation owner mid-capture.
+	go func() {
+		defer func() { <-m.captureSlot }()
+		xml, err := m.captureHierarchy(context.WithoutCancel(ctx))
+		finished <- result{xml, err}
+	}()
+	select {
+	case value := <-finished:
+		return value.xml, value.err
+	case <-ctx.Done():
+		if !honorContext {
+			value := <-finished
+			return value.xml, value.err
+		}
+		return "", ctx.Err()
+	}
+}
+
+func (m *Manager) captureHierarchy(ctx context.Context) (string, error) {
+	work, cancel := m.dumpContext(ctx)
 	defer cancel()
-	_ = ctx
 	xml, err := m.collectHierarchy(work)
+	if errors.Is(err, errNovaHealthTimeout) && work.Err() == nil {
+		return m.collectHierarchy(work)
+	}
 	if err == nil || !shouldPromoteNova(m.novaPrimaryReady(), err) {
 		return xml, err
 	}
-	m.systemDumpUnreliable = true
-	if promoteErr := m.promoteNovaPrimary(); promoteErr != nil {
-		return "", fmt.Errorf("%w; nova promote: %v", err, promoteErr)
+	m.markSystemDumpUnreliable()
+	if promoteErr := m.promoteNovaPrimary(work); promoteErr != nil {
+		return "", fmt.Errorf("%w; nova promote: %w", err, promoteErr)
 	}
 	for attempt := 0; attempt < 3; attempt++ {
 		xml, err = m.collectHierarchy(work)
-		if err == nil {
-			return xml, nil
+		if metrics := captureMetrics(work); err == nil && metrics != nil {
+			metrics.Fallback = true
+		}
+		if err == nil || errors.Is(err, ErrUiAutomationDisconnected) {
+			return xml, err
 		}
 		timer := time.NewTimer(400 * time.Millisecond)
 		select {
@@ -200,7 +287,9 @@ func (m *Manager) Hierarchy(ctx context.Context) (string, error) {
 	return xml, err
 }
 
-func (m *Manager) dumpContext() (context.Context, context.CancelFunc) {
+func (m *Manager) dumpContext(parent context.Context) (context.Context, context.CancelFunc) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	timeout := m.timeout
 	if timeout <= 0 {
 		timeout = 15 * time.Second
@@ -208,7 +297,7 @@ func (m *Manager) dumpContext() (context.Context, context.CancelFunc) {
 	if timeout < 30*time.Second && (m.novaMode == "nova" || m.systemDumpUnreliable) {
 		timeout = 30 * time.Second
 	}
-	return context.WithTimeout(context.Background(), timeout)
+	return context.WithTimeout(parent, timeout)
 }
 
 func (m *Manager) deviceSDK(ctx context.Context) int {
@@ -231,33 +320,50 @@ func (m *Manager) deviceSDK(ctx context.Context) int {
 
 // PrepareHierarchy selects a dump backend that this Android build can finish.
 // API 34+ kills or hangs platform `uiautomator dump`; start Nova first and do
-// not run that command.
+// not run that command. API 29-33 also prefer Nova at startup for multi-window
+// metadata, fast input injection, and waitForIdle-free hierarchy capture, while
+// falling back cleanly to platform dump if Nova is unavailable.
 func (m *Manager) PrepareHierarchy(ctx context.Context) error {
-	if m.deviceSDK(ctx) < 34 {
-		return nil
-	}
-	m.systemDumpUnreliable = true
+	sdk := m.deviceSDK(ctx)
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
-	if m.novaMode == "system" || m.novaMode == "shadow" {
+	autoPreferred := false
+	if sdk >= 34 {
+		m.systemDumpUnreliable = true
 		m.novaMode = "nova"
+	} else if sdk >= 29 && m.novaMode == "system" {
+		m.novaMode = "nova"
+		autoPreferred = true
 	}
 	mode := m.novaMode
 	m.mu.Unlock()
 	if mode != "nova" {
 		return nil
 	}
-	return m.startNova()
+	err := m.startNova(ctx)
+	if err != nil && autoPreferred {
+		m.mu.Lock()
+		m.novaMode = "system"
+		m.mu.Unlock()
+	}
+	return err
 }
 
-func (m *Manager) ensureNovaPrimary() error {
+func (m *Manager) ensureNovaPrimary(ctx context.Context) error {
 	m.mu.Lock()
-	need := m.novaMode == "nova" || m.systemDumpUnreliable
-	running := m.running
-	m.mu.Unlock()
-	if !need || running {
+	if !m.novaRetryAfter.IsZero() && time.Now().Before(m.novaRetryAfter) {
+		m.mu.Unlock()
 		return nil
 	}
-	return m.startNova()
+	need := m.novaMode == "nova" || m.systemDumpUnreliable
+	m.mu.Unlock()
+	if !need {
+		return nil
+	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.startNova(ctx)
 }
 
 func (m *Manager) novaPrimaryReady() bool {
@@ -267,7 +373,7 @@ func (m *Manager) novaPrimaryReady() bool {
 }
 
 func shouldPromoteNova(novaReady bool, err error) bool {
-	if novaReady || err == nil {
+	if novaReady || err == nil || errors.Is(err, ErrUiAutomationDisconnected) {
 		return false
 	}
 	return isUnreliableSystemDump(err)
@@ -289,31 +395,63 @@ func isTransientNovaDump(err error) bool {
 	return strings.Contains(message, "without nodes") || strings.Contains(message, "EOF") || strings.Contains(message, "connection refused") || strings.Contains(message, "not connected") || strings.Contains(message, "returned 503")
 }
 
-func (m *Manager) promoteNovaPrimary() error {
+func isNovaPrimingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := err.Error()
+	return strings.Contains(message, "without nodes") || strings.Contains(message, "EOF")
+}
+
+func (m *Manager) promoteNovaPrimary(ctx context.Context) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	m.novaMode = "nova"
 	m.mu.Unlock()
-	return m.startNova()
+	return m.startNova(ctx)
 }
 
+var errNovaHealthTimeout = errors.New("Nova UiAutomator health probe timed out")
+
 func (m *Manager) collectHierarchy(ctx context.Context) (string, error) {
-	if err := m.ensureNovaPrimary(); err != nil && m.systemDumpUnreliable {
-		return "", err
+	var failures []error
+	started := time.Now()
+	startErr := m.ensureNovaPrimary(ctx)
+	if startErr != nil {
+		failures = append(failures, fmt.Errorf("start nova-provider: %w", startErr))
+		m.observe("nova-provider", Snapshot{}, time.Since(started), startErr, true)
 	}
+	retryViaFallback := isTransientNovaDump(startErr) && !errors.Is(startErr, ErrUiAutomationDisconnected)
+	suppressed := m.novaSuppressed()
 	if err := m.waitForShadow(ctx); err != nil {
 		return "", err
 	}
 	m.resetIdleTimer()
+	m.mu.Lock()
+	generation := m.generation
 	m.hierarchyMu.Lock()
 	providers := append([]HierarchyProvider(nil), m.providers...)
 	m.hierarchyMu.Unlock()
-	var failures []error
+	m.mu.Unlock()
 	for index, provider := range providers {
-		if provider.Name() == "system-dump" && m.systemDumpUnreliable {
+		if provider.Name() == "nova-provider" && suppressed {
+			continue
+		}
+		if provider.Name() == "system-dump" && m.isSystemDumpUnreliable() {
 			continue
 		}
 		started := time.Now()
-		readyErr := provider.Ready(ctx)
+		readyCtx := ctx
+		cancelReady := func() {}
+		if provider.Name() == "nova-provider" {
+			readyCtx, cancelReady = context.WithTimeout(ctx, 3*time.Second)
+		}
+		readyErr := provider.Ready(readyCtx)
+		cancelReady()
+		if provider.Name() == "nova-provider" && errors.Is(readyErr, context.DeadlineExceeded) && ctx.Err() == nil {
+			readyErr = errors.Join(errNovaHealthTimeout, readyErr)
+		}
 		var value Snapshot
 		var err error
 		if readyErr == nil {
@@ -322,11 +460,12 @@ func (m *Manager) collectHierarchy(ctx context.Context) (string, error) {
 			err = readyErr
 		}
 		duration := time.Since(started)
+		recordEmptyTree(ctx, err)
 		m.observe(provider.Name(), value, duration, err, true)
 		if err != nil && provider.Name() == "system-dump" && isUnreliableSystemDump(fmt.Errorf("system-dump: %w", err)) {
-			m.systemDumpUnreliable = true
+			m.markSystemDumpUnreliable()
 		}
-		if err != nil && provider.Name() == "nova-provider" && isTransientNovaDump(err) {
+		if err != nil && provider.Name() == "nova-provider" && isNovaPrimingError(err) {
 			// On some Android 15/16 builds the first accessibility query after
 			// instrumentation startup only primes the active-window cache. Retry on
 			// the same owner before tearing it down; a separate system dump cannot
@@ -343,11 +482,25 @@ func (m *Manager) collectHierarchy(ctx context.Context) (string, error) {
 					err = readyErr
 				}
 				retryCancel()
+				recordEmptyTree(ctx, err)
 				m.observe(provider.Name(), value, time.Since(retryStarted), err, true)
 			}
 		}
 		if err == nil {
-			if index > 0 {
+			if provider.Name() == "nova-provider" {
+				m.mu.Lock()
+				if m.generation == generation {
+					m.novaRetryAfter = time.Time{}
+					m.bridgeRetry = bridgeBackoff{}
+				}
+				m.mu.Unlock()
+			} else if retryViaFallback {
+				m.suppressNovaForFallback()
+			}
+			if index > 0 || startErr != nil || suppressed {
+				if metrics := captureMetrics(ctx); metrics != nil {
+					metrics.Fallback = true
+				}
 				m.metricsMu.Lock()
 				m.metrics.Fallbacks++
 				m.metricsMu.Unlock()
@@ -360,30 +513,79 @@ func (m *Manager) collectHierarchy(ctx context.Context) (string, error) {
 		// command cannot own the accessibility bridge at the same time. Release a
 		// failed Nova primary before attempting the system provider, otherwise the
 		// fallback is predictably killed and is not a real fallback at all.
-		if provider.Name() == "nova-provider" && index+1 < len(providers) && !m.systemDumpUnreliable {
-			fallbackContext, fallbackCancel := context.WithTimeout(ctx, m.timeout)
-			stopErr := m.stopNovaForFallback(fallbackContext)
-			fallbackCancel()
-			if stopErr != nil {
-				failures = append(failures, fmt.Errorf("release nova provider for fallback: %w", stopErr))
-				break
+		if provider.Name() == "nova-provider" {
+			// A silent health endpoint can leave the instrumentation process
+			// alive. Release the owned generation before the next capture.
+			disconnected := errors.Is(err, ErrUiAutomationDisconnected)
+			retryViaFallback = isTransientNovaDump(err) && !disconnected
+			if disconnected || errors.Is(err, context.DeadlineExceeded) || m.hasViableFallback(providers, index) {
+				if stopErr := m.stopNovaForFallback(context.Background(), generation, disconnected); stopErr != nil {
+					failures = append(failures, fmt.Errorf("release nova provider: %w", stopErr))
+					break
+				}
 			}
 		}
 	}
+	m.clearNovaSuppression()
 	if len(failures) == 0 {
 		return "", errors.New("no hierarchy providers configured")
 	}
 	return "", fmt.Errorf("hierarchy collection failed: %w", errors.Join(failures...))
 }
 
-func (m *Manager) stopNovaForFallback(ctx context.Context) error {
+func (m *Manager) hasViableFallback(providers []HierarchyProvider, failedIndex int) bool {
+	for index := failedIndex + 1; index < len(providers); index++ {
+		if providers[index].Name() == "system-dump" && m.isSystemDumpUnreliable() {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (m *Manager) suppressNovaForFallback() {
 	m.mu.Lock()
-	active := m.novaMode == "nova" && m.running && m.owned && m.ownedPackage == novaHostPackage
+	m.novaRetryAfter = time.Now().Add(30 * time.Second)
+	m.mu.Unlock()
+}
+
+func (m *Manager) novaSuppressed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.novaRetryAfter.IsZero() && time.Now().Before(m.novaRetryAfter)
+}
+
+func (m *Manager) clearNovaSuppression() {
+	m.mu.Lock()
+	m.novaRetryAfter = time.Time{}
+	m.mu.Unlock()
+}
+
+func (m *Manager) isSystemDumpUnreliable() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.systemDumpUnreliable
+}
+
+func (m *Manager) markSystemDumpUnreliable() {
+	m.mu.Lock()
+	m.systemDumpUnreliable = true
+	m.mu.Unlock()
+}
+
+func (m *Manager) stopNovaForFallback(ctx context.Context, generation uint64, disconnected bool) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.mu.Lock()
+	active := m.generation == generation && m.novaMode == "nova" && m.running && m.owned && m.ownedPackage == novaHostPackage
+	if disconnected && m.generation == generation {
+		m.bridgeRetry.failed(time.Now())
+	}
 	m.mu.Unlock()
 	if !active {
 		return nil
 	}
-	return m.Stop(ctx)
+	return m.stop(ctx)
 }
 
 func (m *Manager) waitForShadow(ctx context.Context) error {
@@ -453,7 +655,12 @@ func (m *Manager) observe(name string, value Snapshot, duration time.Duration, e
 }
 
 func (m *Manager) startShadow(primary Snapshot) {
+	m.mu.Lock()
+	generation := m.generation
+	m.hierarchyMu.Lock()
 	provider := m.shadowProvider
+	m.hierarchyMu.Unlock()
+	m.mu.Unlock()
 	if provider == nil {
 		return
 	}
@@ -467,6 +674,17 @@ func (m *Manager) startShadow(primary Snapshot) {
 	}
 	go func() {
 		defer func() { <-m.shadowSlot }()
+		// A transient instrumentation must finish releasing its host before a
+		// concurrent Stop/Start can replace it with a new owner.
+		m.lifecycleMu.Lock()
+		defer m.lifecycleMu.Unlock()
+		m.mu.Lock()
+		stale := m.generation != generation
+		retryPending := m.bridgeRetry.pending(time.Now()) != nil
+		m.mu.Unlock()
+		if stale || retryPending {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), m.timeout)
 		defer cancel()
 		started := time.Now()
@@ -476,6 +694,13 @@ func (m *Manager) startShadow(primary Snapshot) {
 			value, err = provider.Hierarchy(ctx)
 		}
 		m.observe(provider.Name(), value, time.Since(started), err, false)
+		m.mu.Lock()
+		if err == nil {
+			m.bridgeRetry = bridgeBackoff{}
+		} else if errors.Is(err, ErrUiAutomationDisconnected) {
+			m.bridgeRetry.failed(time.Now())
+		}
+		m.mu.Unlock()
 		if err != nil {
 			return
 		}
@@ -579,6 +804,8 @@ func (m *Manager) Running() bool {
 	return running
 }
 func (m *Manager) Start() error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	mode := m.novaMode
 	legacyEnabled := m.legacyEnabled
@@ -587,7 +814,7 @@ func (m *Manager) Start() error {
 		return m.startNovaShadow()
 	}
 	if mode == "nova" {
-		return m.startNova()
+		return m.startNova(context.Background())
 	}
 	if !legacyEnabled {
 		return errors.New("legacy UiAutomator is disabled; select the nova provider or pass --legacy-uiautomator")
@@ -653,13 +880,17 @@ func (m *Manager) startNovaShadow() error {
 	return nil
 }
 
-func (m *Manager) startNova() error {
+func (m *Manager) startNova(caller context.Context) error {
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
 		return nil
 	}
-	mode, address, idleTimeout := m.novaMode, m.novaAddress, m.idleTimeout
+	if err := m.bridgeRetry.pending(time.Now()); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	mode, address, idleTimeout, lexiconPath := m.novaMode, m.novaAddress, m.idleTimeout, m.lexiconPath
 	m.mu.Unlock()
 	checkContext, checkCancel := context.WithTimeout(context.Background(), m.timeout)
 	defer checkCancel()
@@ -682,24 +913,34 @@ func (m *Manager) startNova() error {
 	m.generation++
 	generation := m.generation
 	m.commandContext = cancel
-	m.running = true
 	m.owned = true
 	// Instrumentation code is supplied by the test APK but executes inside the
 	// target host process, so lifecycle cleanup must stop the host package.
 	m.ownedPackage = novaHostPackage
 	m.mu.Unlock()
-	m.resetIdleTimer()
 	go func() {
-		_, _ = m.executor.Run(ctx, "am", "instrument", "-w", "-r", "-e", "token", token, "-e", "port", port, "-e", "idleTimeoutMillis", fmt.Sprint(idleTimeout.Milliseconds()), novaInstrumentation)
+		args := []string{"instrument", "-w", "-r", "-e", "token", token, "-e", "port", port, "-e", "idleTimeoutMillis", fmt.Sprint(idleTimeout.Milliseconds())}
+		if lexiconPath != "" {
+			args = append(args, "-e", "lexiconPath", lexiconPath)
+		}
+		args = append(args, novaInstrumentation)
+		_, _ = m.executor.Run(ctx, "am", args...)
 		m.instrumentationExited(generation)
 	}()
-	deadline := time.Now().Add(m.timeout)
+	health, cancelHealth := context.WithTimeout(ctx, m.timeout)
+	defer cancelHealth()
+	if metrics := captureMetrics(caller); metrics != nil {
+		health = context.WithValue(health, captureMetricsKey{}, metrics)
+	}
 	var readyErr error
-	for time.Now().Before(deadline) {
-		readyContext, readyCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		readyErr = provider.Ready(readyContext)
-		readyCancel()
+	for health.Err() == nil {
+		readyErr = provider.Ready(health)
 		if readyErr == nil {
+			m.mu.Lock()
+			if !m.owned || m.generation != generation {
+				m.mu.Unlock()
+				return errors.New("nova UiAutomator exited during startup")
+			}
 			m.hierarchyMu.Lock()
 			if mode == "nova" {
 				m.providers = append([]HierarchyProvider{provider}, m.baseProviders...)
@@ -707,11 +948,29 @@ func (m *Manager) startNova() error {
 				m.shadowProvider = provider
 			}
 			m.hierarchyMu.Unlock()
+			m.novaToken = token
+			m.running = true
+			m.mu.Unlock()
+			m.resetIdleTimer()
 			return nil
 		}
-		time.Sleep(50 * time.Millisecond)
+		if errors.Is(readyErr, ErrUiAutomationDisconnected) {
+			m.mu.Lock()
+			m.bridgeRetry.failed(time.Now())
+			m.mu.Unlock()
+			break
+		}
+		select {
+		case <-health.Done():
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	_ = m.Stop(context.Background())
+	if readyErr == nil {
+		readyErr = health.Err()
+	}
+	if stopErr := m.stop(context.Background()); stopErr != nil {
+		readyErr = errors.Join(readyErr, fmt.Errorf("release nova provider: %w", stopErr))
+	}
 	return fmt.Errorf("nova UiAutomator did not become ready: %w", readyErr)
 }
 
@@ -742,20 +1001,28 @@ func (m *Manager) instrumentationExited(generation uint64) {
 	m.running = false
 	m.owned = false
 	m.ownedPackage = ""
+	m.novaToken = ""
 	m.commandContext = nil
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
 	}
-	m.mu.Unlock()
 	m.resetProviderSelection()
+	m.mu.Unlock()
 }
 
 func (m *Manager) Stop(ctx context.Context) error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.stop(ctx)
+}
+
+func (m *Manager) stop(ctx context.Context) error {
 	m.mu.Lock()
 	cancel := m.commandContext
 	owned := m.owned
 	ownedPackage := m.ownedPackage
+	shadowStandby := m.novaMode == "shadow" && ownedPackage == novaHostPackage && cancel == nil
 	if owned {
 		m.generation++
 	}
@@ -763,6 +1030,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 	m.running = false
 	m.owned = false
 	m.ownedPackage = ""
+	m.novaToken = ""
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 		m.idleTimer = nil
@@ -775,6 +1043,9 @@ func (m *Manager) Stop(ctx context.Context) error {
 		cancel()
 	}
 	m.resetProviderSelection()
+	if shadowStandby {
+		return nil
+	}
 	c, done := context.WithTimeout(ctx, m.timeout)
 	defer done()
 	_, err := m.executor.Run(c, "am", "force-stop", ownedPackage)
@@ -811,6 +1082,17 @@ func (m *Manager) resetIdleTimer() {
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
 	}
-	m.idleTimer = time.AfterFunc(m.idleTimeout, func() { _ = m.Stop(context.Background()) })
+	var idleTimer *time.Timer
+	idleTimer = time.AfterFunc(m.idleTimeout, func() {
+		m.lifecycleMu.Lock()
+		defer m.lifecycleMu.Unlock()
+		m.mu.Lock()
+		current := m.idleTimer == idleTimer
+		m.mu.Unlock()
+		if current {
+			_ = m.stop(context.Background())
+		}
+	})
+	m.idleTimer = idleTimer
 }
 func (m *Manager) ResetCommandTimeout() { m.resetIdleTimer() }

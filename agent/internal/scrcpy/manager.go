@@ -15,14 +15,13 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"regexp"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 const (
@@ -320,13 +319,19 @@ func (m *Manager) start(ctx context.Context, options Options) (*session, error) 
 		abandonSession(s)
 		return nil, err
 	}
-	s.video = video
+	if !s.setVideo(video) {
+		abandonSession(s)
+		return nil, errControlSessionClosed
+	}
 	control, err := dialSocket(ctx, name)
 	if err != nil {
 		abandonSession(s)
 		return nil, err
 	}
-	s.control = control
+	if !s.setControl(control) {
+		abandonSession(s)
+		return nil, errControlSessionClosed
+	}
 	go s.readDeviceMessages()
 	if err = ctx.Err(); err != nil {
 		abandonSession(s)
@@ -482,8 +487,6 @@ func (m *Manager) endControl(token uint64) {
 	m.controlActive = false
 }
 
-var sizePattern = regexp.MustCompile(`(?m)(?:Override|Physical) size:\s*(\d+)x(\d+)`)
-
 func physicalSize(ctx context.Context) (uint16, uint16) {
 	commandCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -499,14 +502,8 @@ func physicalSize(ctx context.Context) (uint16, uint16) {
 }
 
 func parsePhysicalSize(output string) (uint16, uint16, bool) {
-	matches := sizePattern.FindAllStringSubmatch(strings.TrimSpace(output), -1)
-	if len(matches) == 0 {
-		return 0, 0, false
-	}
-	match := matches[len(matches)-1]
-	width, widthErr := strconv.ParseUint(match[1], 10, 16)
-	height, heightErr := strconv.ParseUint(match[2], 10, 16)
-	if widthErr != nil || heightErr != nil || width == 0 || height == 0 {
+	width, height, ok := sessionpolicy.ParseDisplaySize(output)
+	if !ok || width > 65535 || height > 65535 {
 		return 0, 0, false
 	}
 	return uint16(width), uint16(height), true
@@ -531,6 +528,7 @@ func writeJSON(ctx context.Context, ws *websocket.Conn, value any) error {
 }
 
 type session struct {
+	connMu         sync.Mutex
 	video, control net.Conn
 	command        *exec.Cmd
 	cancel         context.CancelFunc
@@ -565,14 +563,45 @@ func (s *session) closed() bool {
 	}
 }
 
+func (s *session) setVideo(conn net.Conn) bool {
+	s.connMu.Lock()
+	if s.closed() {
+		s.connMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return false
+	}
+	s.video = conn
+	s.connMu.Unlock()
+	return true
+}
+
+func (s *session) setControl(conn net.Conn) bool {
+	s.connMu.Lock()
+	if s.closed() {
+		s.connMu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return false
+	}
+	s.control = conn
+	s.connMu.Unlock()
+	return true
+}
+
 func (s *session) close() {
 	s.closeOnce.Do(func() {
+		s.connMu.Lock()
 		close(s.done)
-		if s.video != nil {
-			_ = s.video.Close()
+		video, control := s.video, s.control
+		s.connMu.Unlock()
+		if video != nil {
+			_ = video.Close()
 		}
-		if s.control != nil {
-			_ = s.control.Close()
+		if control != nil {
+			_ = control.Close()
 		}
 		if s.cancel != nil {
 			s.cancel()
@@ -735,6 +764,8 @@ func (s *session) readDeviceMessages() {
 }
 
 func (s *session) publishClipboardAck(sequence uint64) bool {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
 	for {
 		if s.closed() {
 			return false
@@ -767,6 +798,19 @@ func (s *session) publishClipboardAck(sequence uint64) bool {
 		case <-s.done:
 			return false
 		case <-s.ackSpace:
+		case <-timer.C:
+			// Backpressure timed out with no consumer draining stale entries;
+			// evict the oldest unconsumed ack so readDeviceMessages never wedges.
+			s.ackMu.Lock()
+			if len(s.ackOrder) >= clipboardAckQueueSize {
+				oldest := s.ackOrder[0]
+				s.ackOrder = s.ackOrder[1:]
+				delete(s.ackPending, oldest)
+			}
+			s.ackPending[sequence] = struct{}{}
+			s.ackOrder = append(s.ackOrder, sequence)
+			s.ackMu.Unlock()
+			return true
 		}
 	}
 }

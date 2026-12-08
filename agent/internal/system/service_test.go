@@ -123,7 +123,7 @@ func TestParsePerformanceProbes(t *testing.T) {
 		t.Fatalf("janky=%d err=%v", janky, err)
 	}
 	battery := ParseBattery("status: 2\nlevel: 83\ntemperature: 306\n")
-	if battery.Status != "charging" || battery.Level != 83 || battery.Temperature != 30.6 {
+	if battery.Status != "charging" || battery.Level != 83 || battery.Temperature == nil || *battery.Temperature != 30.6 {
 		t.Fatalf("battery=%#v", battery)
 	}
 	if normalizeCurrentMA(-528000) != -528 {

@@ -11,11 +11,14 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 const SchemaVersion = "xtest-recording/v1"
+const maxRecordingActions = 10000
+const maxActionDurationMillis = 60000
 
-var packagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 var requestPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 var screenshotHashPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 var referencePathPattern = regexp.MustCompile(`^screenshots/step-[0-9]{6}\.png$`)
@@ -73,16 +76,27 @@ type ActionTarget struct {
 }
 
 type Case struct {
-	SchemaVersion  string    `json:"schemaVersion"`
-	Task           string    `json:"task,omitempty"`
-	Name           string    `json:"name"`
-	Package        string    `json:"package"`
-	RecordedAt     time.Time `json:"recordedAt"`
-	RecordedWidth  int       `json:"recordedWidth,omitempty"`
-	RecordedHeight int       `json:"recordedHeight,omitempty"`
-	Actions        []Action  `json:"actions"`
-	Integrity      string    `json:"integrity"`
+	Incident       *IncidentCheckpoint `json:"incidentCheckpoint,omitempty"`
+	SchemaVersion  string              `json:"schemaVersion"`
+	Task           string              `json:"task,omitempty"`
+	Name           string              `json:"name"`
+	Package        string              `json:"package"`
+	RecordedAt     time.Time           `json:"recordedAt"`
+	RecordedWidth  int                 `json:"recordedWidth,omitempty"`
+	RecordedHeight int                 `json:"recordedHeight,omitempty"`
+	Display        *RecordedDisplay    `json:"display,omitempty"`
+	Actions        []Action            `json:"actions"`
+	Integrity      string              `json:"integrity"`
 }
+
+// Historical v1 cases omit display and use the natural touch-panel axes.
+// A present descriptor identifies display-relative points in all actions.
+type RecordedDisplay struct {
+	CoordinateSpace string `json:"coordinateSpace"`
+	Rotation        int    `json:"rotation"`
+}
+
+const displayCoordinates = "display-normalized"
 
 func (c *Case) Validate() error {
 	if c.SchemaVersion != SchemaVersion {
@@ -94,7 +108,7 @@ func (c *Case) Validate() error {
 	if c.Task != "" && !validLabel(c.Task) {
 		return errors.New("recording task must be 1-80 safe characters")
 	}
-	if !packagePattern.MatchString(strings.TrimSpace(c.Package)) {
+	if !sessionpolicy.ValidPackage(strings.TrimSpace(c.Package)) {
 		return errors.New("invalid Android package name")
 	}
 	if c.RecordedAt.IsZero() {
@@ -103,64 +117,80 @@ func (c *Case) Validate() error {
 	if (c.RecordedWidth == 0) != (c.RecordedHeight == 0) || c.RecordedWidth < 0 || c.RecordedHeight < 0 {
 		return errors.New("recorded display dimensions must both be positive or both omitted")
 	}
-	if len(c.Actions) > 10000 {
+	if d := c.Display; d != nil && (d.CoordinateSpace != displayCoordinates || d.Rotation < 0 || d.Rotation > 3 || c.RecordedWidth == 0) {
+		return errors.New("invalid recorded display coordinates or rotation")
+	}
+	if len(c.Actions) > maxRecordingActions {
 		return errors.New("recording is limited to 10000 actions")
 	}
 	var previous int64 = -1
 	for index, action := range c.Actions {
-		if action.OffsetMillis < previous || action.OffsetMillis < 0 || action.OffsetMillis > int64((24*time.Hour)/time.Millisecond) {
-			return fmt.Errorf("action %d has invalid timeline offset", index)
+		if c.Incident != nil && (action.Type != "tap" || !hasGuideTarget(action) || !strings.HasPrefix(action.Target.Activity, c.Package+"/") || fullActivity(c.Package, action.Target.Activity) == "") {
+			return fmt.Errorf("incident action %d requires a named tap in a recorded target Activity", index)
+		}
+		if err := action.validate(index, previous, c.Incident != nil); err != nil {
+			return err
 		}
 		previous = action.OffsetMillis
-		if action.DurationMillis < 0 || action.DurationMillis > 60000 {
-			return fmt.Errorf("action %d has invalid duration", index)
+	}
+	if c.Incident != nil && (!c.Incident.valid() || len(c.Actions) == 0) {
+		return errors.New("invalid incident checkpoint")
+	}
+	return nil
+}
+
+func (action Action) validate(index int, previous int64, semanticOnly bool) error {
+	if action.OffsetMillis < previous || action.OffsetMillis < 0 || action.OffsetMillis > int64((24*time.Hour)/time.Millisecond) {
+		return fmt.Errorf("action %d has invalid timeline offset", index)
+	}
+	if action.DurationMillis < 0 || action.DurationMillis > maxActionDurationMillis {
+		return fmt.Errorf("action %d has invalid duration", index)
+	}
+	if action.Target != nil {
+		if (!action.Target.Bounds.valid() && !(semanticOnly && action.Target.Bounds == (Bounds{}))) || !safeTargetValue(action.Target.ResourceID) || !safeTargetValue(action.Target.Text) || !safeTargetValue(action.Target.ContentDescription) || !safeTargetValue(action.Target.ClassName) || !safeTargetValue(action.Target.Activity) || !safeTargetValue(action.Target.ObservationID) {
+			return fmt.Errorf("action %d has invalid semantic target", index)
 		}
-		if action.Target != nil {
-			if !action.Target.Bounds.valid() || !safeTargetValue(action.Target.ResourceID) || !safeTargetValue(action.Target.Text) || !safeTargetValue(action.Target.ContentDescription) || !safeTargetValue(action.Target.ClassName) || !safeTargetValue(action.Target.Activity) || !safeTargetValue(action.Target.ObservationID) {
-				return fmt.Errorf("action %d has invalid semantic target", index)
-			}
+	}
+	switch action.Type {
+	case "tap", "long_press", "double_tap":
+		if !validPoint(action.Start) {
+			return fmt.Errorf("action %d has invalid coordinates", index)
 		}
-		switch action.Type {
-		case "tap", "long_press", "double_tap":
-			if !validPoint(action.Start) {
-				return fmt.Errorf("action %d has invalid coordinates", index)
-			}
-		case "swipe":
-			if !validPoint(action.Start) || !validPoint(action.End) {
-				return fmt.Errorf("action %d has invalid coordinates", index)
-			}
-		case "key":
-			if action.KeyCode != 4 {
-				return fmt.Errorf("action %d uses a key outside the recording allowlist", index)
-			}
-		case "text":
-			if !utf8.ValidString(action.Text) || len(action.Text) > 4096 || strings.ContainsRune(action.Text, '\x00') {
-				return fmt.Errorf("action %d has invalid UTF-8 text", index)
-			}
-			if action.Focus && !validPoint(action.Start) {
-				return fmt.Errorf("action %d has invalid focus coordinates", index)
-			}
-		case "multi_touch":
-			if len(action.Contacts) < 2 || len(action.Contacts) > 10 || action.DurationMillis < 1 {
-				return fmt.Errorf("action %d has invalid multi-touch contacts", index)
-			}
-			seen := map[int]bool{}
-			for _, contact := range action.Contacts {
-				if contact.Index < 0 || contact.Index > 9 || seen[contact.Index] || !validPoint(contact.Start) || !validPoint(contact.End) {
-					return fmt.Errorf("action %d has invalid multi-touch contact", index)
-				}
-				seen[contact.Index] = true
-			}
-		case "assert_screenshot":
-			if !screenshotHashPattern.MatchString(action.ScreenshotHash) || action.MaxHashDistance < 0 || action.MaxHashDistance > 16 {
-				return fmt.Errorf("action %d has invalid screenshot assertion", index)
-			}
-			if action.ReferencePath != "" && !referencePathPattern.MatchString(action.ReferencePath) {
-				return fmt.Errorf("action %d has invalid screenshot reference path", index)
-			}
-		default:
-			return fmt.Errorf("action %d has unsupported type %q", index, action.Type)
+	case "swipe":
+		if !validPoint(action.Start) || !validPoint(action.End) {
+			return fmt.Errorf("action %d has invalid coordinates", index)
 		}
+	case "key":
+		if action.KeyCode != 4 {
+			return fmt.Errorf("action %d uses a key outside the recording allowlist", index)
+		}
+	case "text":
+		if !utf8.ValidString(action.Text) || len(action.Text) > 4096 || strings.ContainsRune(action.Text, '\x00') {
+			return fmt.Errorf("action %d has invalid UTF-8 text", index)
+		}
+		if action.Focus && !validPoint(action.Start) {
+			return fmt.Errorf("action %d has invalid focus coordinates", index)
+		}
+	case "multi_touch":
+		if len(action.Contacts) < 2 || len(action.Contacts) > 10 || action.DurationMillis < 1 {
+			return fmt.Errorf("action %d has invalid multi-touch contacts", index)
+		}
+		seen := map[int]bool{}
+		for _, contact := range action.Contacts {
+			if contact.Index < 0 || contact.Index > 9 || seen[contact.Index] || !validPoint(contact.Start) || !validPoint(contact.End) {
+				return fmt.Errorf("action %d has invalid multi-touch contact", index)
+			}
+			seen[contact.Index] = true
+		}
+	case "assert_screenshot":
+		if !screenshotHashPattern.MatchString(action.ScreenshotHash) || action.MaxHashDistance < 0 || action.MaxHashDistance > 16 {
+			return fmt.Errorf("action %d has invalid screenshot assertion", index)
+		}
+		if action.ReferencePath != "" && !referencePathPattern.MatchString(action.ReferencePath) {
+			return fmt.Errorf("action %d has invalid screenshot reference path", index)
+		}
+	default:
+		return fmt.Errorf("action %d has unsupported type %q", index, action.Type)
 	}
 	return nil
 }
@@ -239,8 +269,20 @@ func validPoint(point Point) bool {
 }
 
 func cloneCase(value Case) Case {
+	if value.Incident != nil {
+		checkpoint := *value.Incident
+		value.Incident = &checkpoint
+	}
+	if value.Display != nil {
+		display := *value.Display
+		value.Display = &display
+	}
 	value.Actions = append([]Action(nil), value.Actions...)
 	for index := range value.Actions {
+		if value.Actions[index].Target != nil {
+			target := *value.Actions[index].Target
+			value.Actions[index].Target = &target
+		}
 		value.Actions[index].Contacts = append([]Contact(nil), value.Actions[index].Contacts...)
 	}
 	return value

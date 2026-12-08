@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/evaluation"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/exploration"
@@ -11,6 +12,17 @@ import (
 )
 
 func (a *API) registerExplorationRoutes(m *http.ServeMux) {
+	m.HandleFunc("GET /v1/exploration/controls", func(w http.ResponseWriter, r *http.Request) {
+		if !a.requireExplorer(w) {
+			return
+		}
+		choices, err := a.explorer.ControlChoices(r.Context(), r.URL.Query().Get("package"))
+		if err != nil {
+			fail(w, http.StatusConflict, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, choices)
+	})
 	m.HandleFunc("POST /v1/exploration/preview", a.explorationPreview)
 	m.HandleFunc("POST /v1/exploration/sessions", a.startExploration)
 	m.HandleFunc("GET /v1/exploration/sessions/current", a.explorationState)
@@ -28,37 +40,33 @@ func (a *API) monkeyReport(w http.ResponseWriter, r *http.Request) {
 		scenario = "unspecified"
 	}
 	if a.explorer != nil && useExplorationForMonkey(a.explorer.State(), a.runner.State()) {
-		report := evaluation.FromNova(scenario, Version, a.explorer.State(), a.explorer.Graph(), a.explorer.Steps())
-		writeJSON(w, http.StatusOK, report)
+		writeJSON(w, http.StatusOK, a.goExplorationReport(scenario))
 		return
 	}
 	state := a.runner.State()
-	report := evaluation.FromRunner(scenario, Version, runner.RunConfig{RequestID: state.RequestID, Package: state.Package}, state)
+	report := evaluation.FromRunner(scenario, Version, runner.RunConfig{RequestID: state.RequestID, Package: state.Package, Seed: state.Seed}, state)
 	writeJSON(w, http.StatusOK, report)
 }
 
-func (a *API) bindExplorationTargets(config *exploration.Config) error {
-	if len(config.TargetCases) == 0 {
-		a.clearMonkeyTargetPlan()
-		a.explorer.SetTargetReplay(nil)
-		return nil
-	}
-	run := runner.RunConfig{RequestID: config.RequestID, Package: config.Package}
+func (a *API) prepareExplorationTargets(config *exploration.Config) (*monkeyTargetPlan, error) {
+	run := runner.RunConfig{RequestID: config.RequestID, Package: config.Package, ControlBlacklist: config.ControlBlacklist, BlockedRegions: config.BlockedRegions, StopOnScreenOff: config.StopOnScreenOff}
 	for _, target := range config.TargetCases {
 		run.TargetCases = append(run.TargetCases, runner.TargetCase{Activity: target.Activity, Task: target.Task, Case: target.Case})
 	}
 	plan, err := a.prepareMonkeyTargetPlan(&run)
-	if err != nil {
-		return err
-	}
-	if plan == nil {
-		a.clearMonkeyTargetPlan()
-		a.explorer.SetTargetReplay(nil)
-		return nil
-	}
-	a.setMonkeyTargetPlan(plan)
-	a.explorer.SetTargetReplay(a.playPreparedTarget)
-	return nil
+	config.RequestID = run.RequestID
+	return plan, err
+}
+
+func (a *API) startPlannedExploration(r *http.Request, config exploration.Config, plan *monkeyTargetPlan) (exploration.State, error) {
+	return a.explorer.StartContextOnAccepted(r.Context(), config, func() {
+		a.setMonkeyTargetPlan(plan)
+		if plan == nil {
+			a.explorer.SetTargetReplay(nil)
+		} else {
+			a.explorer.SetTargetGuide(a.playGuidedTarget)
+		}
+	})
 }
 
 func useExplorationForMonkey(explored exploration.State, runnerState runner.State) bool {
@@ -84,8 +92,24 @@ func (a *API) explorationReport(w http.ResponseWriter, r *http.Request) {
 	if scenario == "" {
 		scenario = "unspecified"
 	}
-	report := evaluation.FromNova(scenario, Version, a.explorer.State(), a.explorer.Graph(), a.explorer.Steps())
-	writeJSON(w, http.StatusOK, report)
+	writeJSON(w, http.StatusOK, a.goExplorationReport(scenario))
+}
+
+func (a *API) goExplorationReport(scenario string) evaluation.RunReport {
+	state, graph, steps, receipts, samples := a.explorer.ReportSnapshot()
+	report := evaluation.FromNovaEvidence(scenario, Version, state, graph, steps, receipts)
+	if len(samples) > 0 {
+		observations := make([]evaluation.HealthSample, 0, len(samples))
+		for _, s := range samples {
+			observations = append(observations, evaluation.HealthSample{Timestamp: s.Timestamp, HealthTotals: evaluation.HealthTotals{
+				Attempts: s.Attempts, Successes: s.Successes, Fallbacks: s.Fallbacks, EmptyTrees: s.EmptyTrees,
+				HTTP503: s.HTTP503, Steps: s.Steps, States: s.States, Recoveries: s.Recoveries,
+			}})
+		}
+		health := evaluation.EvaluateHealth(observations, observations[len(observations)-1].HealthTotals, 90*time.Second)
+		report.Health = &health
+	}
+	return report
 }
 
 func (a *API) requireExplorer(w http.ResponseWriter) bool {
@@ -120,7 +144,7 @@ func (a *API) explorationPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	analysis, err := a.explorer.Preview(r.Context(), request.Package, request.Rules)
 	if err != nil {
-		fail(w, http.StatusConflict, err)
+		failHierarchy(w, http.StatusConflict, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true, "analysis": analysis})
@@ -130,7 +154,7 @@ func (a *API) startExploration(w http.ResponseWriter, r *http.Request) {
 	if !a.requireExplorer(w) {
 		return
 	}
-	var config exploration.Config
+	config := exploration.DefaultConfig()
 	if !decodeExplorationJSON(w, r, &config) {
 		return
 	}
@@ -157,15 +181,14 @@ func (a *API) startExploration(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := a.bindExplorationTargets(&config); err != nil {
+	plan, err := a.prepareExplorationTargets(&config)
+	if err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
-	state, err := a.explorer.Start(config)
+	state, err := a.startPlannedExploration(r, config, plan)
 	if err != nil {
-		a.clearMonkeyTargetPlan()
-		a.explorer.SetTargetReplay(nil)
-		fail(w, http.StatusConflict, err)
+		failHierarchy(w, http.StatusConflict, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, state)

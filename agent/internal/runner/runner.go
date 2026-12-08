@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 	"io"
 	"os"
 	"os/exec"
@@ -28,27 +29,35 @@ import (
 
 var ErrAlreadyRunning = errors.New("runner already active")
 var ErrRequestConflict = errors.New("requestId was already used with different Runner configuration")
-var packagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 var requestPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 type RunConfig struct {
-	RequestID          string       `json:"requestId,omitempty"`
-	Package            string       `json:"package"`
-	DurationSeconds    int          `json:"durationSeconds"`
-	ThrottleMillis     int          `json:"throttleMillis"`
-	Seed               int64        `json:"seed,omitempty"`
-	InputCasesPerField int          `json:"inputCasesPerField,omitempty"`
-	InputMaxLength     int          `json:"inputMaxLength,omitempty"`
-	LowBatteryExit     bool         `json:"lowBatteryExit,omitempty"`
-	MinBattery         int          `json:"minBatteryPercent,omitempty"`
-	ActivityMode       string       `json:"activityMode,omitempty"`
-	RenderFallbackMode string       `json:"renderFallbackMode,omitempty"`
-	Activities         []string     `json:"activities,omitempty"`
-	TargetActivities   []string     `json:"targetActivities,omitempty"`
-	ControlBlacklist   []string     `json:"controlBlacklist,omitempty"`
-	TargetCases        []TargetCase `json:"targetCases,omitempty"`
-	TargetToken        string       `json:"-"`
-	ControlToken       string       `json:"-"`
+	BusinessScope
+	PickerFixtureSHA256 string                        `json:"pickerFixtureSha256,omitempty"`
+	BlockedRegions      []sessionpolicy.ControlRegion `json:"blockedRegions,omitempty"`
+	HandoffActivities   []string                      `json:"handoffActivities,omitempty"`
+	StopOnScreenOff     bool                          `json:"stopOnScreenOff,omitempty"`
+	AdvancedGestures    bool                          `json:"advancedGestures,omitempty"`
+	RequestID           string                        `json:"requestId,omitempty"`
+	Package             string                        `json:"package"`
+	DurationSeconds     int                           `json:"durationSeconds"`
+	RequireFullDuration bool                          `json:"requireFullDuration,omitempty"`
+	ThrottleMillis      int                           `json:"throttleMillis"`
+	SkipScreenshots     bool                          `json:"skipScreenshots,omitempty"`
+	ScreenshotMode      string                        `json:"screenshotMode,omitempty"`
+	Seed                int64                         `json:"seed,omitempty"`
+	InputCasesPerField  int                           `json:"inputCasesPerField,omitempty"`
+	InputMaxLength      int                           `json:"inputMaxLength,omitempty"`
+	LowBatteryExit      bool                          `json:"lowBatteryExit,omitempty"`
+	MinBattery          int                           `json:"minBatteryPercent,omitempty"`
+	ActivityMode        string                        `json:"activityMode,omitempty"`
+	RenderFallbackMode  string                        `json:"renderFallbackMode,omitempty"`
+	Activities          []string                      `json:"activities,omitempty"`
+	TargetActivities    []string                      `json:"targetActivities,omitempty"`
+	ControlBlacklist    []string                      `json:"controlBlacklist,omitempty"`
+	TargetCases         []TargetCase                  `json:"targetCases,omitempty"`
+	TargetToken         string                        `json:"-"`
+	ControlToken        string                        `json:"-"`
 }
 
 type TargetCase struct {
@@ -58,7 +67,16 @@ type TargetCase struct {
 }
 
 func (c RunConfig) Validate() error {
-	if !packagePattern.MatchString(strings.TrimSpace(c.Package)) {
+	if c.PickerFixtureSHA256 != "" && !ValidPickerDigest(c.PickerFixtureSHA256) {
+		return fmt.Errorf("pickerFixtureSha256 must be a lowercase SHA-256 digest")
+	}
+	if err := c.BusinessScope.Validate(c.Package); err != nil {
+		return err
+	}
+	if c.ScreenshotMode != "" && c.ScreenshotMode != "incident" && c.ScreenshotMode != "session" {
+		return fmt.Errorf("screenshotMode must be incident or session")
+	}
+	if !sessionpolicy.ValidPackage(strings.TrimSpace(c.Package)) {
 		return fmt.Errorf("invalid Android package name")
 	}
 	if c.RequestID != "" && !requestPattern.MatchString(c.RequestID) {
@@ -75,6 +93,9 @@ func (c RunConfig) Validate() error {
 	}
 	if c.InputMaxLength < 0 || c.InputMaxLength > 256 {
 		return fmt.Errorf("inputMaxLength must be between 1 and 256 when set")
+	}
+	if err := sessionpolicy.Validate(c.Package, c.HandoffActivities, c.BlockedRegions); err != nil {
+		return err
 	}
 	if c.LowBatteryExit && (c.MinBattery < 1 || c.MinBattery > 100) {
 		return fmt.Errorf("minBatteryPercent must be between 1 and 100")
@@ -111,6 +132,11 @@ func (c RunConfig) Validate() error {
 		}
 	}
 	return nil
+}
+
+func ValidPickerDigest(value string) bool {
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size && strings.ToLower(value) == value
 }
 
 func FromLegacy(id string, args []string) (RunConfig, error) {
@@ -150,54 +176,64 @@ func FromLegacy(id string, args []string) (RunConfig, error) {
 }
 
 type State struct {
-	RequestID            string                           `json:"requestId,omitempty"`
-	Identity             execution.Identity               `json:"identity"`
-	Package              string                           `json:"package,omitempty"`
-	RenderFallbackMode   string                           `json:"renderFallbackMode,omitempty"`
-	Running              bool                             `json:"running"`
-	Finalizing           bool                             `json:"finalizing,omitempty"`
-	PID                  int                              `json:"pid,omitempty"`
-	StartedAt            *time.Time                       `json:"startedAt,omitempty"`
-	EndedAt              *time.Time                       `json:"endedAt,omitempty"`
-	Events               int64                            `json:"events"`
-	LastEventAt          *time.Time                       `json:"lastEventAt,omitempty"`
-	CurrentActivity      string                           `json:"currentActivity,omitempty"`
-	CurrentScene         string                           `json:"currentScene,omitempty"`
-	LastAction           string                           `json:"lastAction,omitempty"`
-	ExternalPackage      string                           `json:"externalPackage,omitempty"`
-	StopReason           string                           `json:"stopReason,omitempty"`
-	FailureType          string                           `json:"failureType,omitempty"`
-	ExitCode             int                              `json:"exitCode"`
-	Error                string                           `json:"error,omitempty"`
-	CrashCount           int                              `json:"crashCount"`
-	ANRCount             int                              `json:"anrCount"`
-	NativeCrashCount     int                              `json:"nativeCrashCount"`
-	AbnormalExitCount    int                              `json:"abnormalExitCount"`
-	DiagnosticsAvailable bool                             `json:"diagnosticsAvailable"`
-	DiagnosticsComplete  bool                             `json:"diagnosticsComplete"`
-	DiagnosticsTruncated bool                             `json:"diagnosticsTruncated,omitempty"`
-	GeneralLogTruncated  bool                             `json:"generalLogTruncated,omitempty"`
-	IncidentLogTruncated bool                             `json:"incidentLogTruncated,omitempty"`
-	DiagnosticSources    map[string]DiagnosticSourceState `json:"diagnosticSources,omitempty"`
-	DiagnosticErrors     []string                         `json:"diagnosticErrors,omitempty"`
-	ArtifactDir          string                           `json:"artifactDir,omitempty"`
-	LogPath              string                           `json:"logPath"`
-	LegacyLogPath        string                           `json:"legacyLogPath,omitempty"`
-	ManifestPath         string                           `json:"manifestPath,omitempty"`
-	CoveragePath         string                           `json:"coveragePath,omitempty"`
-	GraphPath            string                           `json:"graphPath,omitempty"`
-	LogcatPath           string                           `json:"logcatPath,omitempty"`
-	CrashPath            string                           `json:"crashPath,omitempty"`
-	ANRPath              string                           `json:"anrPath,omitempty"`
-	NativeCrashPath      string                           `json:"nativeCrashPath,omitempty"`
-	DiagnosticsPath      string                           `json:"diagnosticsPath,omitempty"`
-	ExitInfoPath         string                           `json:"exitInfoPath,omitempty"`
-	EvidenceIndexPath    string                           `json:"evidenceIndexPath,omitempty"`
-	Exploration          ExplorationMetrics               `json:"exploration"`
-	Screenshots          []string                         `json:"screenshots,omitempty"`
-	ArtifactErrors       []string                         `json:"artifactErrors,omitempty"`
-	OverlaySuppressed    bool                             `json:"overlaySuppressed"`
-	OverlayControlError  string                           `json:"overlayControlError,omitempty"`
+	AdvancedGesturesAllowed bool                             `json:"advancedGesturesAllowed,omitempty"`
+	Seed                    int64                            `json:"seed,omitempty"`
+	ConfigDigest            string                           `json:"configDigest,omitempty"`
+	RequestID               string                           `json:"requestId,omitempty"`
+	Identity                execution.Identity               `json:"identity"`
+	Package                 string                           `json:"package,omitempty"`
+	RenderFallbackMode      string                           `json:"renderFallbackMode,omitempty"`
+	Running                 bool                             `json:"running"`
+	Finalizing              bool                             `json:"finalizing,omitempty"`
+	PID                     int                              `json:"pid,omitempty"`
+	StartedAt               *time.Time                       `json:"startedAt,omitempty"`
+	EndedAt                 *time.Time                       `json:"endedAt,omitempty"`
+	Events                  int64                            `json:"events"`
+	LastEventAt             *time.Time                       `json:"lastEventAt,omitempty"`
+	CurrentActivity         string                           `json:"currentActivity,omitempty"`
+	CurrentScene            string                           `json:"currentScene,omitempty"`
+	LastAction              string                           `json:"lastAction,omitempty"`
+	ExternalPackage         string                           `json:"externalPackage,omitempty"`
+	StopReason              string                           `json:"stopReason,omitempty"`
+	ExecutionStopReason     string                           `json:"executionStopReason,omitempty"`
+	DurationSeconds         int                              `json:"durationSeconds,omitempty"`
+	RequireFullDuration     bool                             `json:"requireFullDuration,omitempty"`
+	FailureType             string                           `json:"failureType,omitempty"`
+	ExitCode                int                              `json:"exitCode"`
+	Error                   string                           `json:"error,omitempty"`
+	DistinctJavaCrashes     *int                             `json:"distinctJavaCrashes,omitempty"`
+	CrashCount              int                              `json:"crashCount"`
+	ANRCount                int                              `json:"anrCount"`
+	NativeCrashCount        int                              `json:"nativeCrashCount"`
+	AbnormalExitCount       int                              `json:"abnormalExitCount"`
+	DiagnosticsAvailable    bool                             `json:"diagnosticsAvailable"`
+	DiagnosticsComplete     bool                             `json:"diagnosticsComplete"`
+	DiagnosticsTruncated    bool                             `json:"diagnosticsTruncated,omitempty"`
+	GeneralLogTruncated     bool                             `json:"generalLogTruncated,omitempty"`
+	AppLogSignals           *AppLogSignals                   `json:"appLogSignals,omitempty"`
+	IncidentLogTruncated    bool                             `json:"incidentLogTruncated,omitempty"`
+	DiagnosticSources       map[string]DiagnosticSourceState `json:"diagnosticSources,omitempty"`
+	DiagnosticErrors        []string                         `json:"diagnosticErrors,omitempty"`
+	ArtifactDir             string                           `json:"artifactDir,omitempty"`
+	LogPath                 string                           `json:"logPath"`
+	LegacyLogPath           string                           `json:"legacyLogPath,omitempty"`
+	ManifestPath            string                           `json:"manifestPath,omitempty"`
+	Coverage                *ActivityCoverage                `json:"activityCoverage,omitempty"`
+	BusinessCoverage        *ActivityCoverage                `json:"businessCoverage,omitempty"`
+	CoveragePath            string                           `json:"coveragePath,omitempty"`
+	GraphPath               string                           `json:"graphPath,omitempty"`
+	LogcatPath              string                           `json:"logcatPath,omitempty"`
+	CrashPath               string                           `json:"crashPath,omitempty"`
+	ANRPath                 string                           `json:"anrPath,omitempty"`
+	NativeCrashPath         string                           `json:"nativeCrashPath,omitempty"`
+	DiagnosticsPath         string                           `json:"diagnosticsPath,omitempty"`
+	ExitInfoPath            string                           `json:"exitInfoPath,omitempty"`
+	EvidenceIndexPath       string                           `json:"evidenceIndexPath,omitempty"`
+	Exploration             ExplorationMetrics               `json:"exploration"`
+	Screenshots             []string                         `json:"screenshots,omitempty"`
+	ArtifactErrors          []string                         `json:"artifactErrors,omitempty"`
+	OverlaySuppressed       bool                             `json:"overlaySuppressed"`
+	OverlayControlError     string                           `json:"overlayControlError,omitempty"`
 }
 
 // ActivityState is the lock-only subset used by health checks and UI polling.
@@ -209,6 +245,13 @@ type ActivityState struct {
 }
 
 type ExplorationMetrics struct {
+	EventTiming                 *EventTiming                 `json:"eventTiming,omitempty"`
+	Continuity                  *Continuity                  `json:"continuity,omitempty"`
+	Progress                    *execution.ProgressSeries    `json:"progress,omitempty"`
+	RelaunchYield               *execution.RelaunchYield     `json:"relaunchYield,omitempty"`
+	Navigation                  *execution.NavigationQuality `json:"navigation,omitempty"`
+	ObservedSemanticTransitions *int                         `json:"observedSemanticTransitions,omitempty"`
+	execution.WindowRecoveryMetrics
 	States                       int   `json:"states"`
 	Edges                        int   `json:"edges"`
 	Taps                         int   `json:"taps"`
@@ -251,7 +294,7 @@ type ScreenshotSource interface {
 type Factory interface {
 	Command(context.Context, RunConfig) *exec.Cmd
 }
-type AppProcessFactory struct{ Classpath, StopFile string }
+type AppProcessFactory struct{ Classpath, StopFile, LexiconPath string }
 
 func (f AppProcessFactory) Command(ctx context.Context, c RunConfig) *exec.Cmd {
 	inputCases, inputMaxLength := c.InputCasesPerField, c.InputMaxLength
@@ -267,6 +310,21 @@ func (f AppProcessFactory) Command(ctx context.Context, c RunConfig) *exec.Cmd {
 		"--render-fallback-mode", normalizedRenderFallbackMode(c.RenderFallbackMode)}
 	if c.Seed != 0 {
 		args = append(args, "--seed", strconv.FormatInt(c.Seed, 10))
+	}
+	if c.StopOnScreenOff {
+		args = append(args, "--stop-on-screen-off")
+	}
+	if c.AdvancedGestures {
+		args = append(args, "--advanced-gestures")
+	}
+	if c.PickerFixtureSHA256 != "" {
+		args = append(args, "--picker-fixture-sha256", c.PickerFixtureSHA256)
+	}
+	for _, name := range c.HandoffActivities {
+		args = append(args, "--handoff-activity", sessionpolicy.Canonical(name))
+	}
+	for _, rule := range c.BlockedRegions {
+		args = append(args, "--blocked-region", sessionpolicy.Canonical(rule.Activity)+"|"+rule.Attribute+"|"+rule.Value)
 	}
 	if c.LowBatteryExit {
 		args = append(args, "--low-battery-exit", "--min-battery", strconv.Itoa(c.MinBattery))
@@ -293,7 +351,11 @@ func (f AppProcessFactory) Command(ctx context.Context, c RunConfig) *exec.Cmd {
 		args = append(args, "--control-token", c.ControlToken)
 	}
 	cmd := exec.CommandContext(ctx, "app_process", args...)
-	cmd.Env = append(os.Environ(), "CLASSPATH="+f.Classpath)
+	env := append(os.Environ(), "CLASSPATH="+f.Classpath)
+	if strings.TrimSpace(f.LexiconPath) != "" {
+		env = append(env, "XTEST_NOVA_LEXICON_PATH="+strings.TrimSpace(f.LexiconPath))
+	}
+	cmd.Env = env
 	return cmd
 }
 
@@ -304,7 +366,15 @@ func normalizedRenderFallbackMode(value string) string {
 	return value
 }
 
+type eventLogCache struct {
+	path    string
+	size    int64
+	modTime int64
+	valid   bool
+}
+
 type Manager struct {
+	startMu           sync.Mutex
 	mu                sync.Mutex
 	factory           Factory
 	stopFile, logPath string
@@ -316,12 +386,17 @@ type Manager struct {
 	}
 	command            *exec.Cmd
 	controlToken       string
+	pickerConfig       RunConfig
+	pickerContext      context.Context
+	cancelPicker       context.CancelFunc
 	requestFingerprint string
 	runGeneration      uint64
 	stopRequested      bool
 	cancel             context.CancelFunc
 	finalizationDone   chan struct{}
 	state              State
+	eventCache         eventLogCache
+	eventLogParser     func(string) (eventRecord, []string, ExplorationMetrics, liveState, error)
 }
 
 const (
@@ -336,7 +411,7 @@ const (
 	// file hashing, evidence indexing and manifest persistence. Shutdown callers
 	// must not use a shorter budget while run artifacts are still being sealed.
 	FinalizationTimeout = coverageDiscoveryTimeout + coverageFallbackTimeout +
-		diagnosticsCollectionTimeout + finalScreenshotTimeout +
+		diagnosticsCollectionTimeout + finalScreenshotTimeout + anrAttachmentTimeout +
 		overlayRestoreTimeout + finalizationFileOperationSlack
 )
 
@@ -346,6 +421,11 @@ func runConfigFingerprint(config RunConfig) string {
 	encoded, _ := json.Marshal(config)
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
+}
+
+func (c RunConfig) EvaluationDigest() string {
+	c.RequestID = ""
+	return runConfigFingerprint(c)
 }
 
 func NewWithArtifacts(factory Factory, stopFile, legacyLogPath, artifactRoot string, screenshot ScreenshotSource, activitySources ...interface {
@@ -363,17 +443,36 @@ func NewWithArtifacts(factory Factory, stopFile, legacyLogPath, artifactRoot str
 func (m *Manager) State() State {
 	m.mu.Lock()
 	state := m.state
+	cache := m.eventCache
+	parser := m.eventLogParser
 	m.mu.Unlock()
 	if !state.Running || state.LogPath == "" {
 		return state
 	}
-	_, _, metrics, live, err := parseEventLog(state.LogPath)
+	var statSize, statModTime int64
+	hasStat := false
+	if info, statErr := os.Stat(state.LogPath); statErr == nil {
+		statSize = info.Size()
+		statModTime = info.ModTime().UnixNano()
+		hasStat = true
+		if cache.valid && cache.path == state.LogPath && cache.size == statSize && cache.modTime == statModTime {
+			return state
+		}
+	}
+	if parser == nil {
+		parser = parseEventLog
+	}
+	_, _, metrics, live, err := parser(state.LogPath)
 	if err != nil {
 		return state
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.state.Running && m.state.RequestID == state.RequestID {
+		if hasStat && m.eventCache.valid && m.eventCache.path == state.LogPath &&
+			(statSize < m.eventCache.size || (statSize == m.eventCache.size && statModTime < m.eventCache.modTime)) {
+			return m.state
+		}
 		m.state.Events = live.Events
 		m.state.Exploration = metrics
 		m.state.LastEventAt = live.LastEventAt
@@ -381,6 +480,14 @@ func (m *Manager) State() State {
 		m.state.CurrentScene = live.CurrentScene
 		m.state.LastAction = live.LastAction
 		m.state.ExternalPackage = live.ExternalPackage
+		if hasStat {
+			m.eventCache = eventLogCache{
+				path:    state.LogPath,
+				size:    statSize,
+				modTime: statModTime,
+				valid:   true,
+			}
+		}
 	}
 	return m.state
 }
@@ -406,6 +513,17 @@ func newControlToken() (string, error) {
 	return hex.EncodeToString(value), nil
 }
 
+func (m *Manager) AuthorizePicker(token string) (RunConfig, context.Context, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	valid := m.state.Running && !m.stopRequested && m.pickerContext != nil && token != "" &&
+		subtle.ConstantTimeCompare([]byte(token), []byte(m.controlToken)) == 1
+	if !valid {
+		return RunConfig{}, nil, false
+	}
+	return m.pickerConfig, m.pickerContext, true
+}
+
 func (m *Manager) Start(c RunConfig) (State, error) {
 	if e := c.Validate(); e != nil {
 		return m.State(), e
@@ -415,12 +533,15 @@ func (m *Manager) Start(c RunConfig) (State, error) {
 		c.RequestID = fmt.Sprintf("nova-%d", time.Now().UnixNano())
 	}
 	fingerprint := runConfigFingerprint(c)
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
 	m.mu.Lock()
 	if m.state.Running || m.state.Finalizing {
 		if c.RequestID != "" && c.RequestID == m.state.RequestID {
 			s := m.state
+			existingFingerprint := m.requestFingerprint
 			m.mu.Unlock()
-			if fingerprint != m.requestFingerprint {
+			if fingerprint != existingFingerprint {
 				return s, ErrRequestConflict
 			}
 			return s, nil
@@ -438,18 +559,18 @@ func (m *Manager) Start(c RunConfig) (State, error) {
 	c.ControlToken = controlToken
 	if c.RequestID == m.state.RequestID && m.state.StartedAt != nil {
 		s := m.state
+		existingFingerprint := m.requestFingerprint
 		m.mu.Unlock()
-		if fingerprint != m.requestFingerprint {
+		if fingerprint != existingFingerprint {
 			return s, ErrRequestConflict
 		}
 		return s, nil
 	}
+	m.mu.Unlock()
 	_ = os.Remove(m.stopFile)
 	session, e := m.openSession(c)
 	if e != nil {
-		s := m.state
-		m.mu.Unlock()
-		return s, e
+		return m.State(), e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	now := time.Now().UTC()
@@ -458,7 +579,14 @@ func (m *Manager) Start(c RunConfig) (State, error) {
 			CollectIncidents(context.Context, string, time.Time) diagnosticCapture
 		})
 		if supportsSessionCapture {
-			session.diagnosticStream, session.diagnosticStreamError = startSessionLogCapture(ctx, c.Package)
+			source := m.screenshot
+			if c.SkipScreenshots {
+				source = nil
+			}
+			session.diagnosticStream, session.diagnosticStreamError = StartIncidentLog(ctx, c.Package, now, session.dir, source)
+			if session.diagnosticStream != nil && source != nil {
+				session.writer = io.MultiWriter(session.writer, &slowObservationWriter{stream: session.diagnosticStream, pkg: c.Package})
+			}
 		}
 	}
 	cmd := m.factory.Command(ctx, c)
@@ -470,7 +598,7 @@ func (m *Manager) Start(c RunConfig) (State, error) {
 	if e = cmd.Start(); e != nil {
 		cancel()
 		if session.diagnosticStream != nil {
-			_, _, _ = session.diagnosticStream.stop()
+			_, _, _ = session.diagnosticStream.Stop()
 		}
 		session.close()
 		if session.dir != "" {
@@ -481,19 +609,25 @@ func (m *Manager) Start(c RunConfig) (State, error) {
 			_ = companioncontrol.RestoreOverlay(restoreContext, platform.OSExecutor{})
 			cancelRestore()
 		}
-		s := m.state
-		m.mu.Unlock()
-		return s, e
+		return m.State(), e
 	}
+	m.mu.Lock()
 	m.command = cmd
 	m.controlToken = controlToken
+	if c.PickerFixtureSHA256 != "" {
+		m.pickerConfig = c
+		m.pickerContext, m.cancelPicker = context.WithCancel(ctx)
+	}
 	m.requestFingerprint = fingerprint
 	m.stopRequested = false
 	m.cancel = cancel
 	m.finalizationDone = make(chan struct{})
 	m.runGeneration++
+	m.eventCache = eventLogCache{}
 	identity := execution.NewIdentity("runner", c.RequestID, m.runGeneration)
-	m.state = State{RequestID: c.RequestID, Identity: identity, Package: c.Package, RenderFallbackMode: c.RenderFallbackMode, Running: true, PID: cmd.Process.Pid,
+	m.state = State{AdvancedGesturesAllowed: c.AdvancedGestures && len(c.BlockedRegions) == 0 && len(c.ControlBlacklist) == 0, RequestID: c.RequestID, Identity: identity, Package: c.Package, RenderFallbackMode: c.RenderFallbackMode, Running: true, PID: cmd.Process.Pid,
+		ConfigDigest: c.EvaluationDigest(), DurationSeconds: c.DurationSeconds, RequireFullDuration: c.RequireFullDuration,
+		Seed:      c.Seed,
 		StartedAt: &now, LogPath: session.logPath, LegacyLogPath: session.legacyLogPath,
 		ArtifactDir: session.dir, ManifestPath: session.manifestPath, CoveragePath: session.coveragePath, GraphPath: session.graphPath,
 		LogcatPath: session.logcatPath, CrashPath: session.crashPath, ANRPath: session.anrPath,
@@ -503,32 +637,35 @@ func (m *Manager) Start(c RunConfig) (State, error) {
 	} else if overlayErr != nil {
 		m.state.OverlayControlError = overlayErr.Error()
 	}
-	if session.dir != "" && m.screenshot != nil {
-		time.Sleep(350 * time.Millisecond)
-		if path, captureErr := m.captureScreenshot(session.dir, "start.png"); captureErr == nil {
-			m.state.Screenshots = append(m.state.Screenshots, path)
-		} else {
-			m.state.ArtifactErrors = append(m.state.ArtifactErrors, "start screenshot: "+captureErr.Error())
-		}
-	}
 	state := m.state
 	m.mu.Unlock()
+	if session.dir != "" && m.screenshot != nil && !c.SkipScreenshots && c.ScreenshotMode == "session" {
+		time.Sleep(350 * time.Millisecond)
+		path, captureErr := m.captureScreenshot(session.dir, "start.png")
+		m.mu.Lock()
+		if m.command == cmd {
+			if captureErr == nil {
+				m.state.Screenshots = append(m.state.Screenshots, path)
+			} else {
+				m.state.ArtifactErrors = append(m.state.ArtifactErrors, "start screenshot: "+captureErr.Error())
+			}
+			state = m.state
+		}
+		m.mu.Unlock()
+	}
 	_ = writeManifest(session.manifestPath, c, state)
 	go m.wait(cmd, cancel, session, c, restoreOverlay)
 	return state, nil
 }
 func (m *Manager) wait(cmd *exec.Cmd, cancel context.CancelFunc, session *runSession, config RunConfig, overlaySuppressed bool) {
 	e := cmd.Wait()
+	now := session.diagnosticStream.EndSession()
 	streamLog, streamTruncated, streamErr := "", false, session.diagnosticStreamError
-	if session.diagnosticStream != nil {
-		streamLog, streamTruncated, streamErr = session.diagnosticStream.stop()
-	}
-	cancel()
 	session.close()
-	now := time.Now().UTC()
 	m.mu.Lock()
 	if m.command != cmd {
 		m.mu.Unlock()
+		cancel()
 		return
 	}
 	state := m.state
@@ -539,9 +676,22 @@ func (m *Manager) wait(cmd *exec.Cmd, cancel context.CancelFunc, session *runSes
 	state.EndedAt = &now
 	m.state = state
 	m.controlToken = ""
+	if m.cancelPicker != nil {
+		m.cancelPicker()
+		m.pickerConfig, m.pickerContext, m.cancelPicker = RunConfig{}, nil, nil
+	}
 	m.cancel = nil
 	m.mu.Unlock()
-	summary, activities, explorationMetrics, live, parseErr := parseEventLog(session.logPath)
+	var pictures []IncidentScreenshot
+	if session.diagnosticStream != nil {
+		streamLog, streamTruncated, streamErr = session.diagnosticStream.Stop()
+		if streamErr == nil {
+			state.AppLogSignals = session.diagnosticStream.AppLogSignals()
+		}
+		pictures = incidentPicturesThrough(session.diagnosticStream.Screenshots(), now)
+	}
+	cancel()
+	summary, activities, explorationMetrics, live, parseErr := parseRunEventLog(session.logPath, "", "", state.StartedAt)
 	if parseErr != nil {
 		state.ArtifactErrors = append(state.ArtifactErrors, "event log: "+parseErr.Error())
 	} else {
@@ -575,8 +725,11 @@ func (m *Manager) wait(cmd *exec.Cmd, cancel context.CancelFunc, session *runSes
 		// supersede this when they contain a real target-app incident.
 		state.StopReason, state.ExitCode, state.Error = "stopped", 0, ""
 	}
+	state.ExecutionStopReason = state.StopReason
 	if session.dir != "" {
-		if coverageErr := writeCoverage(session.coveragePath, config.Package, activities, m.activitySource); coverageErr != nil {
+		coverage := BuildActivityCoverage(config.Package, activities, nil, m.activitySource)
+		state.Coverage = &coverage
+		if coverageErr := coverage.Write(session.coveragePath); coverageErr != nil {
 			state.ArtifactErrors = append(state.ArtifactErrors, "coverage: "+coverageErr.Error())
 		}
 		if graphErr := writeExplorationSummary(session.graphPath, config.Package, explorationMetrics); graphErr != nil {
@@ -608,7 +761,9 @@ func (m *Manager) wait(cmd *exec.Cmd, cancel context.CancelFunc, session *runSes
 			}
 		}
 		cancelDiagnostics()
+		capture.EndedAt = now
 		diagnostics := analyzeDiagnostics(capture, config.Package, *state.StartedAt)
+		mergeLiveIncidents(&diagnostics, pictures)
 		if windows, windowErr := parseRelaunchWindows(session.logPath); windowErr == nil {
 			applyRelaunchExitCorrelation(&diagnostics, windows)
 		}
@@ -645,32 +800,64 @@ func (m *Manager) wait(cmd *exec.Cmd, cancel context.CancelFunc, session *runSes
 			}
 		}
 		incidentAvailable := diagnostics.Sources["crash_buffer"].Available || diagnostics.Sources["event_buffer"].Available || diagnostics.LogcatAvailable || diagnostics.Sources["exit_info"].Available
-		crashes := append(diagnostics.Crashes, diagnostics.NativeCrashes...)
-		attachPrecedingActions(crashes, session.logPath)
-		attachPrecedingActions(diagnostics.ANRs, session.logPath)
-		if err := writeDiagnosticReport(session.crashPath, "xtest-crash/v1", config.Package, incidentAvailable, diagnostics.Complete, diagnostics.IncidentTruncated, crashes, diagnostics.Sources, diagnostics.Errors); err != nil {
+		actions, trailErr := readActionTrail(session.logPath)
+		if trailErr != nil {
+			state.ArtifactErrors = append(state.ArtifactErrors, "action trail: "+trailErr.Error())
+		}
+		attachIncidentActions(diagnostics.Crashes, actions)
+		attachIncidentActions(diagnostics.NativeCrashes, actions)
+		attachIncidentActions(diagnostics.ANRs, actions)
+		incidentFiles, javaCrashes, archiveErr := writeSessionIncidents(session.dir, diagnostics, pictures, config.Package)
+		state.DistinctJavaCrashes = distinctJavaCrashCount(javaCrashes, incidentAvailable || state.CrashCount > 0)
+		crashes := append(javaCrashes, diagnostics.NativeCrashes...)
+		if archiveErr != nil {
+			state.ArtifactErrors = append(state.ArtifactErrors, "incident archive: "+archiveErr.Error())
+		}
+		var incidentDocuments []string
+		for _, name := range incidentFiles {
+			path := filepath.Join(session.dir, name)
+			if strings.EqualFold(filepath.Ext(name), ".png") {
+				state.Screenshots = append(state.Screenshots, filepath.ToSlash(path))
+			} else {
+				incidentDocuments = append(incidentDocuments, path)
+			}
+		}
+		if err := writeDiagnosticReport(session.crashPath, "xtest-crash/v1", config.Package, incidentAvailable, diagnostics.Complete, diagnostics.IncidentTruncated, crashes, diagnostics.Sources, diagnostics.Errors, diagnostics.Window); err != nil {
 			state.ArtifactErrors = append(state.ArtifactErrors, "crash report: "+err.Error())
 		}
-		if err := writeDiagnosticReport(session.anrPath, "xtest-anr/v1", config.Package, incidentAvailable, diagnostics.Complete, diagnostics.IncidentTruncated, diagnostics.ANRs, diagnostics.Sources, diagnostics.Errors); err != nil {
+		if err := writeDiagnosticReport(session.anrPath, "xtest-anr/v1", config.Package, incidentAvailable, diagnostics.Complete, diagnostics.IncidentTruncated, diagnostics.ANRs, diagnostics.Sources, diagnostics.Errors, diagnostics.Window); err != nil {
 			state.ArtifactErrors = append(state.ArtifactErrors, "ANR report: "+err.Error())
 		}
 		if err := writeExitInfoReport(session.exitInfoPath, config.Package, diagnostics); err != nil {
 			state.ArtifactErrors = append(state.ArtifactErrors, "exit info report: "+err.Error())
 		}
-		name := "finish.png"
-		if state.FailureType != "" || state.StopReason == "target_case_failed" || state.StopReason == "unexpected_exit" || state.ExitCode != 0 {
-			name = "failure.png"
-		}
-		if path, captureErr := m.captureScreenshot(session.dir, name); captureErr == nil {
-			state.Screenshots = append(state.Screenshots, path)
-		} else if m.screenshot != nil {
-			state.ArtifactErrors = append(state.ArtifactErrors, "final screenshot: "+captureErr.Error())
+		if m.screenshot != nil && !config.SkipScreenshots && config.ScreenshotMode == "session" {
+			name := "finish.png"
+			if state.FailureType != "" || state.StopReason == "target_case_failed" || state.StopReason == "unexpected_exit" || state.ExitCode != 0 {
+				name = "failure.png"
+			}
+			if path, captureErr := m.captureScreenshot(session.dir, name); captureErr == nil {
+				state.Screenshots = append(state.Screenshots, path)
+			} else {
+				state.ArtifactErrors = append(state.ArtifactErrors, "final screenshot: "+captureErr.Error())
+			}
 		}
 		// The manifest is the final derived artifact. Its persisted state must
 		// describe the completed session rather than the in-memory transition
 		// used while the files above were still being generated.
 		state.Finalizing = false
+		if len(config.BusinessActivities) > 0 {
+			business := config.BusinessScope.ObservedCoverage(config.Package, activities, live.FirstObservedAt, state.StopReason)
+			state.BusinessCoverage = &business
+			if err := business.Write(filepath.Join(session.dir, "business_coverage.json")); err != nil {
+				state.ArtifactErrors = append(state.ArtifactErrors, "business coverage: "+err.Error())
+			}
+		}
 		evidencePaths := []string{session.logPath, session.coveragePath, session.graphPath, session.logcatPath, session.crashPath, session.anrPath, session.nativeCrashPath, session.diagnosticsPath, session.exitInfoPath}
+		evidencePaths = append(evidencePaths, incidentDocuments...)
+		if state.BusinessCoverage != nil {
+			evidencePaths = append(evidencePaths, filepath.Join(session.dir, "business_coverage.json"), filepath.Join(session.dir, "business_coverage.txt"))
+		}
 		evidencePaths = append(evidencePaths, state.Screenshots...)
 		index := evidence.Build(session.dir, config.Package, "", state.Identity, evidencePaths)
 		if evidenceErr := evidence.Write(session.evidencePath, index); evidenceErr != nil {
@@ -712,7 +899,7 @@ type runSession struct {
 	logcatPath, crashPath, anrPath, nativeCrashPath, diagnosticsPath, exitInfoPath   string
 	writer                                                                           io.Writer
 	closers                                                                          []io.Closer
-	diagnosticStream                                                                 *sessionLogCapture
+	diagnosticStream                                                                 *IncidentLog
 	diagnosticStreamError                                                            error
 }
 
@@ -790,7 +977,7 @@ func (m *Manager) Stop() (State, error) {
 	cmd, cancel := m.command, m.cancel
 	m.stopRequested = true
 	m.mu.Unlock()
-	if e := os.WriteFile(m.stopFile, []byte("stop\\n"), 0644); e != nil {
+	if e := os.WriteFile(m.stopFile, []byte("stop\n"), 0644); e != nil {
 		m.mu.Lock()
 		if m.command == cmd {
 			m.stopRequested = false
@@ -799,8 +986,13 @@ func (m *Manager) Stop() (State, error) {
 		return m.State(), e
 	}
 	deadline := time.Now().Add(5 * time.Second)
+	m.mu.Lock()
+	if m.command == cmd && m.cancelPicker != nil {
+		m.cancelPicker()
+	}
+	m.mu.Unlock()
 	for time.Now().Before(deadline) {
-		if !m.State().Running {
+		if !m.Activity().Running {
 			return m.State(), nil
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -813,7 +1005,7 @@ func (m *Manager) Stop() (State, error) {
 	}
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if !m.State().Running {
+		if !m.Activity().Running {
 			return m.State(), nil
 		}
 		time.Sleep(25 * time.Millisecond)

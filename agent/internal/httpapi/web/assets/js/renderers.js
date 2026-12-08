@@ -101,12 +101,15 @@
       host.append(el('p', {className: 'empty-state', text: value || '暂无数据'}));
       return;
     }
-    const entries = Object.entries(value).filter(([key, item]) => preferred.includes(key) || (preferred.length === 0 && ['string', 'number', 'boolean'].includes(typeof item)));
+    const entries = preferred.length
+      ? preferred.map(key => [key, key.split('.').reduce((item, field) => item?.[field], value)]).filter(([, item]) => item !== undefined)
+      : Object.entries(value).filter(([, item]) => ['string', 'number', 'boolean'].includes(typeof item));
     const grid = el('div', {className: 'data-grid'});
     entries.slice(0, 12).forEach(([key, item]) => {
       const card = el('div', {className: 'data-item'});
       card.append(el('span', {text: humanize(key)}));
-      card.append(el('strong', {text: typeof item === 'boolean' ? (item ? '是' : '否') : item ?? '—', attrs: {title: String(item ?? '')}}));
+      const formatted = typeof item === 'boolean' ? (item ? '是' : '否') : (item && typeof item === 'object' ? JSON.stringify(item) : (item ?? '—'));
+      card.append(el('strong', {text: formatted, attrs: {title: String(formatted)}}));
       grid.append(card);
     });
     if (entries.length) host.append(grid);

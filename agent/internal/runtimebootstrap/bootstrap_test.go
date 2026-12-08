@@ -39,12 +39,23 @@ type fakeExecutor struct {
 	atomic          bool
 	failAtomicWrite bool
 	pathFailures    map[string]int
+	cancelOnGrant   context.CancelFunc
+	failRestore     bool
 	nextSession     int
 	sessionFiles    map[int]string
 }
 
-func (e *fakeExecutor) Run(_ context.Context, name string, args ...string) (string, error) {
+func (e *fakeExecutor) Run(ctx context.Context, name string, args ...string) (string, error) {
 	e.calls = append(e.calls, name+" "+strings.Join(args, " "))
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if name == "pm" && len(args) == 3 && args[0] == "list" && args[1] == "packages" {
+		if _, ok := e.packages[args[2]]; ok {
+			return "package:" + args[2], nil
+		}
+		return "", nil
+	}
 	if name == "pm" && len(args) >= 2 && args[0] == "path" {
 		if e.pathFailures[args[1]] > 0 {
 			e.pathFailures[args[1]]--
@@ -95,6 +106,9 @@ func (e *fakeExecutor) Run(_ context.Context, name string, args ...string) (stri
 	}
 	if name == "pm" && len(args) >= 3 && args[0] == "install" {
 		target := args[len(args)-1]
+		if args[2] == "-d" && e.failRestore {
+			return "Failure [restore rejected]", nil
+		}
 		if target == e.failInstall {
 			return "Failure", errors.New("install failed")
 		}
@@ -115,6 +129,11 @@ func (e *fakeExecutor) Run(_ context.Context, name string, args ...string) (stri
 		return hex.EncodeToString(sum[:]) + "  " + args[0], nil
 	}
 	if name == "cp" && len(args) == 3 {
+		for pkg, path := range e.packages {
+			if path == args[1] {
+				e.packageForFile[filepath.Base(args[2])] = pkg
+			}
+		}
 		return "", copyFile(args[1], args[2])
 	}
 	if name == "rm" && len(args) >= 2 {
@@ -125,6 +144,10 @@ func (e *fakeExecutor) Run(_ context.Context, name string, args ...string) (stri
 		return "", err
 	}
 	if name == "appops" {
+		if e.cancelOnGrant != nil {
+			e.cancelOnGrant()
+			return "", ctx.Err()
+		}
 		return "", nil
 	}
 	return "", fmt.Errorf("unexpected command %s %v", name, args)
@@ -296,5 +319,61 @@ func TestEnsureRollsBackFilesAndInstalledPackages(t *testing.T) {
 	}
 	if len(executor.packages) != 0 {
 		t.Fatalf("packages not rolled back: %+v", executor.packages)
+	}
+}
+
+func TestEnsurePreservesExistingPackageWhenPathIsUnknown(t *testing.T) {
+	root := t.TempDir()
+	source, targets := testBundle(root)
+	previous := filepath.Join(root, "original.apk")
+	executor := &fakeExecutor{
+		packages: map[string]string{"popup.pkg": previous}, atomic: true,
+		pathFailures: map[string]int{"popup.pkg": packageMatchAttempts},
+	}
+	_, err := New(executor, source, targets).Ensure(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "popup.pkg") || executor.packages["popup.pkg"] != previous ||
+		countCall(executor.calls, "pm install") != 0 || countCall(executor.calls, "pm uninstall") != 0 {
+		t.Fatalf("error=%v packages=%v calls=%v", err, executor.packages, executor.calls)
+	}
+}
+
+func TestEnsureCanceledAfterInstallRecoversOrRetainsBackup(t *testing.T) {
+	for _, failRestore := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restoreFailure=%v", failRestore), func(t *testing.T) {
+			root := t.TempDir()
+			source, targets := testBundle(root)
+			previous := filepath.Join(root, "original.apk")
+			if err := os.WriteFile(previous, []byte("original"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			executor := &fakeExecutor{atomic: true, cancelOnGrant: cancel, failRestore: failRestore,
+				packages:       map[string]string{"popup.pkg": previous},
+				packageForFile: map[string]string{"companion.apk": "popup.pkg", "test.apk": "test.pkg", "host.apk": "host.pkg"},
+			}
+			state, err := New(executor, source, targets).Ensure(ctx)
+			if !errors.Is(err, context.Canceled) || state.Ready || countCall(executor.calls, "pm install -r -d ") != 1 {
+				t.Fatalf("state=%+v err=%v calls=%v", state, err, executor.calls)
+			}
+			if _, found := executor.packages["host.pkg"]; found {
+				t.Fatal("newly installed package survived rollback")
+			}
+			files, err := filepath.Glob(targets.Companion + ".installed.previous-*.apk")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if failRestore {
+				if len(files) != 1 || !strings.Contains(state.Error, files[0]) || !strings.Contains(state.Error, "restore rejected") {
+					t.Fatalf("retained=%v error=%v", files, state.Error)
+				}
+				data, err := os.ReadFile(files[0])
+				if err != nil || string(data) != "original" {
+					t.Fatalf("backup=%q err=%v", data, err)
+				}
+			} else if len(files) != 0 || strings.Contains(state.Error, "restore popup.pkg") {
+				t.Fatalf("successful compensation: backups=%v state=%+v", files, state)
+			}
+		})
 	}
 }

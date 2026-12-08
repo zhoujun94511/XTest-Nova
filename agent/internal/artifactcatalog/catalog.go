@@ -8,15 +8,15 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 var (
-	packagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 	kindPattern    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,39}$`)
 	sessionPattern = regexp.MustCompile(`^\d{8}_\d{6}(?:_\d+)?$`)
 )
 
-const maxScannedSessions = 5000
 const maxFilesPerSession = 500
 
 type Session struct {
@@ -39,7 +39,7 @@ type Catalog struct{ root string }
 func New(root string) *Catalog { return &Catalog{root: filepath.Clean(root)} }
 
 func (c *Catalog) List(packageName, kind string, limit int) ([]Session, error) {
-	if packageName != "" && !packagePattern.MatchString(packageName) {
+	if packageName != "" && !sessionpolicy.ValidPackage(packageName) {
 		return nil, errors.New("invalid package filter")
 	}
 	if kind != "" && !kindPattern.MatchString(kind) {
@@ -55,11 +55,9 @@ func (c *Catalog) List(packageName, kind string, limit int) ([]Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := make([]Session, 0)
-	scanned := 0
-scan:
+	var candidates []Session
 	for _, pkg := range packages {
-		if !packagePattern.MatchString(pkg) || packageName != "" && pkg != packageName {
+		if !sessionpolicy.ValidPackage(pkg) || packageName != "" && pkg != packageName {
 			continue
 		}
 		kinds, readErr := c.childDirectories(filepath.Join(c.root, pkg))
@@ -75,29 +73,35 @@ scan:
 				continue
 			}
 			for _, name := range sessions {
-				if scanned >= maxScannedSessions {
-					break scan
-				}
 				if !sessionPattern.MatchString(name) {
 					continue
 				}
-				scanned++
 				path := filepath.Join(c.root, pkg, artifactKind, name)
 				info, statErr := os.Lstat(path)
 				if statErr != nil || info.Mode()&os.ModeSymlink != 0 {
 					continue
 				}
-				files, filesErr := listFiles(path)
-				if filesErr != nil {
-					continue
-				}
-				result = append(result, Session{Package: pkg, Kind: artifactKind, Name: name, Path: filepath.ToSlash(path), Modified: info.ModTime().UTC(), Files: files})
+				candidates = append(candidates, Session{Package: pkg, Kind: artifactKind, Name: name, Path: filepath.ToSlash(path), Modified: info.ModTime().UTC()})
 			}
 		}
 	}
-	sort.Slice(result, func(i, j int) bool { return result[i].Modified.After(result[j].Modified) })
-	if len(result) > limit {
-		result = result[:limit]
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Modified.Equal(candidates[j].Modified) {
+			return candidates[i].Path > candidates[j].Path
+		}
+		return candidates[i].Modified.After(candidates[j].Modified)
+	})
+	result := make([]Session, 0, min(limit, len(candidates)))
+	for _, session := range candidates {
+		files, err := listFiles(session.Path)
+		if err != nil {
+			continue
+		}
+		session.Files = files
+		result = append(result, session)
+		if len(result) == limit {
+			break
+		}
 	}
 	return result, nil
 }
@@ -122,19 +126,40 @@ func listFiles(directory string) ([]File, error) {
 		return nil, err
 	}
 	result := make([]File, 0, len(entries))
+	addFile := func(entry os.DirEntry, name string) {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() {
+			return
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return
+		}
+		path := filepath.Join(directory, name)
+		result = append(result, File{Name: filepath.ToSlash(name), Path: filepath.ToSlash(path), Size: info.Size()})
+	}
 	for _, entry := range entries {
 		if len(result) >= maxFilesPerSession {
 			break
 		}
-		if entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
+		addFile(entry, entry.Name())
+	}
+	for _, entry := range entries {
+		if len(result) >= maxFilesPerSession {
+			break
+		}
+		if !entry.IsDir() || !(strings.HasPrefix(entry.Name(), "crash_") || strings.HasPrefix(entry.Name(), "anr_")) {
 			continue
 		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
+		files, err := os.ReadDir(filepath.Join(directory, entry.Name()))
+		if err != nil {
 			continue
 		}
-		path := filepath.Join(directory, entry.Name())
-		result = append(result, File{Name: entry.Name(), Path: filepath.ToSlash(path), Size: info.Size()})
+		for _, file := range files {
+			if len(result) == maxFilesPerSession {
+				break
+			}
+			addFile(file, filepath.Join(entry.Name(), file.Name()))
+		}
 	}
 	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
 	return result, nil

@@ -13,6 +13,7 @@ final class AdaptiveScheduler {
     private final long seed;
     private long selectionOrdinal;
     private final Map<String, Stats> stats = new HashMap<>();
+    private final Map<String, Integer> activityVisits = new HashMap<>();
     private final Set<String> seenStates = new HashSet<>();
 
     AdaptiveScheduler(long seed) { this.seed = seed; }
@@ -20,6 +21,7 @@ final class AdaptiveScheduler {
     void inherit(AdaptiveScheduler previous) {
         selectionOrdinal = previous.selectionOrdinal;
         seenStates.addAll(previous.seenStates);
+        activityVisits.putAll(previous.activityVisits);
         for (Map.Entry<String, Stats> entry : previous.stats.entrySet()) stats.put(entry.getKey(), new Stats(entry.getValue()));
     }
 
@@ -68,6 +70,10 @@ final class AdaptiveScheduler {
         if (newState) value.newStates++;
         if (activityChanged) value.newActivities++;
         if (noProgress) value.noProgress++;
+        double reward = activityChanged ? 10.0 : (newState ? 6.0 : (noProgress ? -2.5 : 2.0));
+        value.qValue += 0.35 * (reward - value.qValue);
+        String actKey = activity == null ? "" : activity.toLowerCase(Locale.ROOT);
+        activityVisits.put(actKey, activityVisits.getOrDefault(actKey, 0) + 1);
     }
 
     int attempts(String activity, NodeExplorer.Action action) { return stat(activity, action).attempts; }
@@ -78,7 +84,15 @@ final class AdaptiveScheduler {
         double exploration = 2.0 / Math.sqrt(value.attempts + 1.0);
         double stagnation = 1.0 / (1.0 + value.noProgress);
         double typeFactor = "input".equals(action.type) ? 0.65 : (action.isScrollGesture() ? 0.85 : 1.0);
-        return Math.max(1L, Math.round(100.0 * (novelty + exploration) * stagnation * typeFactor));
+        String actKey = activity == null ? "" : activity.toLowerCase(Locale.ROOT);
+        int totalVisits = activityVisits.getOrDefault(actKey, 0);
+        double qMultiplier = 1.0;
+        if (totalVisits > 0) {
+            double ucb = 1.8 * Math.sqrt(Math.log(totalVisits + 1.0) / (value.transitions + 1.0));
+            double scaled = Math.max(-1.5, Math.min(1.5, (value.qValue + ucb) / 6.0));
+            qMultiplier = Math.exp(scaled);
+        }
+        return Math.max(1L, Math.round(100.0 * (novelty + exploration) * stagnation * typeFactor * qMultiplier));
     }
 
     private Stats stat(String activity, NodeExplorer.Action action) {
@@ -88,6 +102,7 @@ final class AdaptiveScheduler {
 
     private static final class Stats {
         int attempts, transitions, newStates, newActivities, noProgress;
+        double qValue;
         Stats() {}
         Stats(Stats source) {
             attempts = source.attempts;
@@ -95,6 +110,7 @@ final class AdaptiveScheduler {
             newStates = source.newStates;
             newActivities = source.newActivities;
             noProgress = source.noProgress;
+            qValue = source.qValue;
         }
     }
 }

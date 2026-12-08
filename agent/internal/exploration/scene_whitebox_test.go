@@ -2,12 +2,141 @@ package exploration
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 )
 
+func TestFirstRunLanguageUsesVisibleDefault(t *testing.T) {
+	const pkg, main = "example", "example/.LanguageActivity"
+	node := func(label, class string, y int, attrs string) string {
+		return fmt.Sprintf(`<node package="example" class="android.widget.%s" text="%s" bounds="[0,%d][180,%d]" visible-to-user="true" enabled="true" %s/>`, class, label, y, y+35, attrs)
+	}
+	tree := func(heading, checked string, extra string) string {
+		forward := "Continue"
+		if heading == "Langue de l’application" {
+			forward = "Continuer"
+		}
+		return "<hierarchy>" + node(heading, "TextView", 0, "") + node("Deutsch", "RadioButton", 100, `clickable="true" checkable="true" `+checked) + node("Français", "RadioButton", 50, `clickable="true" checkable="true"`) + node(forward, "Button", 200, `clickable="true"`) + extra + "</hierarchy>"
+	}
+	cfg := Config{Package: pkg, EnableScroll: true, DurationSeconds: 180}
+	for _, tc := range []struct{ heading, activity, checked, extra, want string }{
+		{"Select app language", main, "", "", "Français"},
+		{"Select app language", main, `checked="true"`, "", "Continue"},
+		{"Select app language", main, `selected="true"`, "", "Continue"},
+		{"Langue de l’application", main, "", "", "Français"},
+		{"Langue de l’application", main, `checked="true"`, "", "Continuer"},
+		{"Choose language", "example/.Welcome", "", "", "Français"},
+		{"Select app language", "example/.Settings", "", "", ""},
+		{"Select app language", "com.android.settings/.Welcome", "", "", ""},
+		{"Languages to learn", "example/.Welcome", "", "", ""},
+		{"", "example/.Main", "", "", ""},
+		{"Select app language", main, "", node("Open course", "Button", 300, `clickable="true"`), ""},
+	} {
+		a, err := Analyze(tree(tc.heading, tc.checked, tc.extra), pkg, Rules{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		opt, confirm, recognized := startupPicker(&a, tc.activity)
+		if !recognized {
+			if tc.want != "" {
+				t.Fatalf("missing picker %s: %+v", tc.heading, a.Actions)
+			}
+			continue
+		}
+		m := New(nil, nil, nil)
+		l := &runLoop{pending: -1}
+		n := &graphNode{activity: tc.activity, semantic: "picker", analysis: a, tried: map[string]bool{}, actionAttempts: map[string]int{}}
+		c := m.chooseActionLocked(cfg, n, a, tc.activity, l)
+		if c.action.Text != tc.want {
+			t.Fatalf("selected %q on %s, want %q", c.action.Text, tc.activity, tc.want)
+		}
+		if !opt.selected {
+			l.startupLanguageAccepted = map[string]string{tc.activity: semanticActionKey(opt)}
+			c = m.chooseActionLocked(cfg, n, a, tc.activity, l)
+			if c.action.ID != confirm.ID {
+				t.Fatal("successful option did not release confirmation")
+			}
+		}
+	}
+	t.Run("confirmed only after option input executes", func(t *testing.T) {
+		ctx := context.Background()
+		raw := tree("Langue de l’application", "", "")
+		device := &fakeDevice{foreground: pkg, hierarchy: raw}
+		m := New(device, device, device)
+		activity, _ := device.ForegroundActivity(ctx)
+		a, err := Analyze(raw, pkg, Rules{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a.Fingerprint = scopedFingerprint(a.Fingerprint, activity)
+		n := &graphNode{activity: activity, semantic: "picker", analysis: a, tried: map[string]bool{}, actionAttempts: map[string]int{}}
+		l := &runLoop{pending: -1}
+		cfg.RequestID, cfg.FreshnessMode = "language", freshnessStrict
+		for index, attempt := range []struct{ hierarchy, wantAction, receipt string }{
+			{"<hierarchy/>", "Français", "rejected"},
+			{raw, "Français", "executed"},
+			{raw, "Continuer", "executed"},
+		} {
+			device.hierarchy = attempt.hierarchy
+			m.mu.Lock()
+			choice := m.chooseActionLocked(cfg, n, a, activity, l)
+			if choice.action.Text != attempt.wantAction {
+				t.Fatalf("selected %q, want %q", choice.action.Text, attempt.wantAction)
+			}
+			m.executeChosen(ctx, cfg, l, n, a, activity, choice.action)
+			receipt, exists := m.receipts.Lookup(fmt.Sprintf("language:step-%06d", index+1))
+			if !exists || string(receipt.Status) != attempt.receipt {
+				t.Fatalf("expected %s, got %+v", attempt.receipt, receipt)
+			}
+		}
+		if len(device.commands) != 2 || l.startupLanguageAccepted[activity] != "confirmed" {
+			t.Fatalf("inputs=%v, state=%v", device.commands, l.startupLanguageAccepted)
+		}
+	})
+}
+
 // TestSceneWhitebox is the pre-build gate for dialogs that previously stuck a session.
+const shareSheetHierarchy = `<hierarchy><node package="com.example" visible-to-user="true" text="Share with"/></hierarchy>`
+
+func TestInteractiveWindowInputAndSceneEvidence(t *testing.T) {
+	const pkg = "example.target"
+	const close = `<node package="example.target" class="android.widget.Button" text="Close" clickable="true" visible-to-user="true" enabled="true" bounds="[100,100][150,150]"/>`
+	const edit = `<node package="example.target" class="android.widget.Button" text="Edit" clickable="true" visible-to-user="true" enabled="true" bounds="[100,100][150,150]"/>`
+	const purchase = `<node package="example.target" text="Pay now" visible-to-user="true" bounds="[0,0][50,50]"/>`
+	const top = `<node package="example.target" window-active="true" window-focused="true" bounds="[0,0][200,200]">` + close + `</node>`
+	const bottom = `<node package="example.target" window-active="false" window-focused="false" bounds="[0,0][200,200]">` + edit + purchase + `</node>`
+	panel := strings.Replace(top, `window-active="true" window-focused="true"`, `window-type="1" window-layer="3" window-active="false" window-focused="false"`, 1)
+	activity := strings.Replace(bottom, `window-active="false" window-focused="false"`, `window-type="1" window-layer="0" window-active="true" window-focused="true"`, 1)
+	for _, test := range []struct {
+		name, roots  string
+		wantActions  int
+		wantPurchase bool
+	}{
+		{"hidden", close + strings.Replace(purchase, `visible-to-user="true"`, `visible-to-user="false"`, 1), 1, false},
+		{"visible", close + purchase, 1, true},
+		{"covered", bottom + top, 1, false},
+		{"covered order independent", top + bottom, 1, false},
+		{"focus stays on activity under panel", panel + activity, 1, false},
+		{"layers independent of XML order", activity + panel, 1, false},
+		{"panel in adjacent split", strings.NewReplacer("[0,0][200,200]", "[200,0][400,200]", "[100,100][150,150]", "[220,100][250,150]").Replace(panel) + activity, 2, true},
+		{"split", strings.NewReplacer("[0,0][200,200]", "[200,0][400,200]", "[100,100][150,150]", "[220,100][250,150]", "[0,0][50,50]", "[220,0][250,50]").Replace(bottom) + top, 2, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree := "<hierarchy>" + test.roots + "</hierarchy>"
+			a, err := Analyze(tree, pkg, Rules{})
+			if err != nil || len(a.Actions) != test.wantActions {
+				t.Fatalf("actions=%+v err=%v", a.Actions, err)
+			}
+			event, found, err := inspectSpecialActivity(tree, pkg, pkg, pkg+"/.Feed", DefaultConfig().SpecialHandling)
+			if err != nil || found != test.wantPurchase || (found && (event.Kind != "purchase_confirmation" || event.Action == nil || event.Action.Text != "Close")) {
+				t.Fatalf("found=%v event=%+v err=%v", found, event, err)
+			}
+		})
+	}
+}
+
 func TestSceneWhitebox(t *testing.T) {
 	t.Run("payment failure taps close and not feedback", func(t *testing.T) {
 		event := mustPurchaseFailure(t, purchaseFailureHierarchy("90001"))
@@ -25,11 +154,13 @@ func TestSceneWhitebox(t *testing.T) {
 		loop := &runLoop{pending: -1, specialAttempts: map[string]int{}}
 		config := Config{Package: "live.shorttv.apps", DurationSeconds: 1800, IntervalMillis: 100, SpecialHandling: SpecialHandling{MaxAttempts: 2}}
 		for _, code := range []string{"90001", "90002"} {
+			loop.settleUntil = time.Time{} // changing digits keep the same failure scene
 			signal := manager.handleSpecialScene(context.Background(), config, loop, "live.shorttv.apps", purchaseActivity, "", purchaseFailureHierarchy(code))
 			if signal != loopContinue || !loop.purchaseBlocked || loop.allowColdStart {
 				t.Fatalf("code=%s signal=%v blocked=%v cold=%v", code, signal, loop.purchaseBlocked, loop.allowColdStart)
 			}
 		}
+		loop.settleUntil = time.Time{}
 		signal := manager.handleSpecialScene(context.Background(), config, loop, "live.shorttv.apps", purchaseActivity, "", purchaseFailureHierarchy("90003"))
 		if signal != loopRestart || loop.allowColdStart {
 			t.Fatalf("signal=%v cold=%v", signal, loop.allowColdStart)
@@ -74,7 +205,7 @@ func TestSceneWhitebox(t *testing.T) {
 			{ID: "coins", Type: "tap", Description: "5000", ResourceID: "live.shorttv.apps:id/coin_sku_view"},
 		}}
 		node := &graphNode{semantic: "cashier", analysis: analysis, tried: map[string]bool{}, actionAttempts: map[string]int{}}
-		loop := &runLoop{purchaseBlocked: true, exhaustedFingerprint: "cashier", exhaustedCaptures: minimumExhaustedCapturesBeforeStop}
+		loop := &runLoop{purchaseBlocked: true, exhaustedSemantic: "cashier", exhaustedCaptures: minimumExhaustedCapturesBeforeStop}
 		manager.mu.Lock()
 		choice := manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true, MaxBacktracks: 20}, node, analysis, purchaseActivity, loop)
 		manager.mu.Unlock()
@@ -83,7 +214,7 @@ func TestSceneWhitebox(t *testing.T) {
 		}
 	})
 
-	t.Run("executed tap is not reopened when the page fingerprint changes", func(t *testing.T) {
+	t.Run("executed tap is scoped to the observed page", func(t *testing.T) {
 		manager := New(nil, nil, nil)
 		now := time.Now().UTC()
 		manager.state.Running = true
@@ -96,10 +227,17 @@ func TestSceneWhitebox(t *testing.T) {
 		if choice.signal != loopNext || choice.action.ID != "refresh" {
 			t.Fatalf("first=%+v", choice.action)
 		}
-		second := Analysis{Fingerprint: "suggestions-b", Actions: []Action{refresh, back}}
+		manager.markSemanticAction(activity, "a", refresh)
+		second := Analysis{Fingerprint: "suggestions-b", Actions: []Action{refresh}}
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true, MaxBacktracks: 20}, &graphNode{semantic: "b", analysis: second, tried: map[string]bool{}, actionAttempts: map[string]int{}}, second, activity, &runLoop{})
+		if choice.signal != loopNext || choice.action.ID != "refresh" {
+			t.Fatalf("page-local refresh was not selected: %+v signal=%v", choice.action, choice.signal)
+		}
+		manager.markSemanticAction(activity, "b", refresh)
+		third := Analysis{Fingerprint: "suggestions-b", Actions: []Action{refresh, back}}
+		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true, MaxBacktracks: 20}, &graphNode{semantic: "b", analysis: third, tried: map[string]bool{}, actionAttempts: map[string]int{}}, third, activity, &runLoop{})
 		if choice.signal != loopNext || choice.action.ID != "back" {
-			t.Fatalf("repeat refresh was selected: %+v signal=%v", choice.action, choice.signal)
+			t.Fatalf("same-page refresh was reopened: %+v signal=%v", choice.action, choice.signal)
 		}
 	})
 
@@ -117,7 +255,7 @@ func TestSceneWhitebox(t *testing.T) {
 			t.Fatalf("language=%+v signal=%v", choice.action, choice.signal)
 		}
 		only := Analysis{Fingerprint: "settings", Actions: []Action{language}}
-		loop := &runLoop{exhaustedFingerprint: "settings", exhaustedCaptures: minimumExhaustedCapturesBeforeStop}
+		loop := &runLoop{exhaustedSemantic: "settings", exhaustedCaptures: minimumExhaustedCapturesBeforeStop}
 		manager.mu.Lock()
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true, MaxBacktracks: 20}, &graphNode{semantic: "settings", analysis: only, tried: map[string]bool{}, actionAttempts: map[string]int{}}, only, activity, loop)
 		manager.mu.Unlock()
@@ -149,6 +287,15 @@ func TestSceneWhitebox(t *testing.T) {
 		if !isLanguageSwitch(named) || isLanguageSettingsActivity("com.example.language/.MainActivity") || !isLanguageSettingsActivity("com.example/.LanguageActivity") {
 			t.Fatalf("scope named=%v package=%v class=%v", isLanguageSwitch(named), isLanguageSettingsActivity("com.example.language/.MainActivity"), isLanguageSettingsActivity("com.example/.LanguageActivity"))
 		}
+		hierarchy := `<hierarchy><node package="example" resource-id="example:id/languageCollectionTile" clickable="true" bounds="[0,0][400,120]">
+			<node package="example" class="android.widget.TextView" text="Introductory reading" bounds="[20,20][380,100]"/></node>
+			<node package="example" resource-id="example:id/displayLanguagePicker" text="Change" clickable="true" bounds="[0,150][400,220]"/>
+			<node package="example" resource-id="example:id/languageCollectionTile" clickable="true" bounds="[0,250][400,350]"/></hierarchy>`
+		collection, err := Analyze(hierarchy, "example", Rules{})
+		if err != nil || len(collection.Actions) != 1 || collection.Actions[0].Description != "Introductory reading" ||
+			isLanguageSwitch(collection.Actions[0]) || collection.FilteredReasons["control_policy"] != 2 {
+			t.Fatalf("named content and guarded language controls: %+v err=%v", collection, err)
+		}
 		option := Action{ID: "japanese", Type: "tap", Text: "日本語", ResourceID: "com.example:id/label"}
 		picker := Analysis{Fingerprint: "picker", Actions: []Action{option, notify}}
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true}, &graphNode{semantic: "picker", analysis: picker, tried: map[string]bool{}, actionAttempts: map[string]int{}}, picker, "com.example/.LanguageActivity", &runLoop{})
@@ -159,7 +306,7 @@ func TestSceneWhitebox(t *testing.T) {
 		chinese := Action{ID: "zh", Type: "tap", Text: "中文", ResourceID: "com.example:id/zh"}
 		english := Action{ID: "en", Type: "tap", Text: "English", ResourceID: "com.example:id/en"}
 		confirm := Action{ID: "go", Type: "tap", Text: "继续", ResourceID: "com.example:id/next"}
-		launch := Analysis{Fingerprint: "launch-language", Actions: []Action{chinese, english, confirm}}
+		launch := Analysis{Fingerprint: "launch-language", appLanguagePrompt: true, Actions: []Action{english, chinese, confirm}}
 		launchLoop := &runLoop{}
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true}, &graphNode{semantic: "launch-language", analysis: launch, tried: map[string]bool{}, actionAttempts: map[string]int{}}, launch, launchActivity, launchLoop)
 		if choice.signal != loopNext || choice.action.ID != "en" {
@@ -176,14 +323,14 @@ func TestSceneWhitebox(t *testing.T) {
 		}
 		logo := Action{ID: "logo", Type: "tap", ResourceID: "com.example:id/logo"}
 		heading := Action{ID: "heading", Type: "tap", Text: "选择语言", ResourceID: "com.example:id/heading"}
-		decorated := Analysis{Fingerprint: "launch-decorated", Actions: []Action{logo, heading, chinese, english, confirm}}
+		decorated := Analysis{Fingerprint: "launch-decorated", Actions: []Action{logo, heading, english, chinese, confirm}}
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true}, &graphNode{semantic: "launch-decorated", analysis: decorated, tried: map[string]bool{}, actionAttempts: map[string]int{}}, decorated, "com.example/.WelcomeActivity", &runLoop{})
 		if choice.signal != loopNext || choice.action.ID != "en" {
 			t.Fatalf("language page with a blank control did not select English: %+v signal=%v", choice.action, choice.signal)
 		}
 		simplified := Action{ID: "hans", Type: "tap", Text: "简体中文", ResourceID: "com.example:id/hans"}
 		spanish := Action{ID: "es", Type: "tap", Text: "español", ResourceID: "com.example:id/es"}
-		chineseOnly := Analysis{Fingerprint: "launch-chinese", Actions: []Action{simplified, spanish, confirm}}
+		chineseOnly := Analysis{Fingerprint: "launch-chinese", appLanguagePrompt: true, Actions: []Action{simplified, spanish, confirm}}
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true}, &graphNode{semantic: "launch-chinese", analysis: chineseOnly, tried: map[string]bool{}, actionAttempts: map[string]int{}}, chineseOnly, launchActivity, &runLoop{})
 		if choice.signal != loopNext || choice.action.ID != "hans" {
 			t.Fatalf("first-launch language page did not select 中文: %+v signal=%v", choice.action, choice.signal)
@@ -214,7 +361,7 @@ func TestSceneWhitebox(t *testing.T) {
 		}
 	})
 
-	t.Run("external account action remains after other controls are used", func(t *testing.T) {
+	t.Run("semantic page scope reopens a control on a different page", func(t *testing.T) {
 		manager := New(nil, nil, nil)
 		now := time.Now().UTC()
 		manager.state.Running = true
@@ -229,8 +376,8 @@ func TestSceneWhitebox(t *testing.T) {
 		}
 		second := Analysis{Fingerprint: "page-b", Actions: []Action{ordinary, login}}
 		choice = manager.chooseActionLocked(Config{DurationSeconds: 1800, Seed: 1, EnableScroll: true}, &graphNode{semantic: "b", analysis: second, tried: map[string]bool{}, actionAttempts: map[string]int{}}, second, activity, &runLoop{})
-		if choice.signal != loopNext || choice.action.ID != "login" {
-			t.Fatalf("login was not deferred correctly: %+v signal=%v", choice.action, choice.signal)
+		if choice.signal != loopNext || choice.action.ID != "alpha" {
+			t.Fatalf("page-local action was not reopened: %+v signal=%v", choice.action, choice.signal)
 		}
 	})
 
@@ -251,10 +398,11 @@ func TestSceneWhitebox(t *testing.T) {
 	})
 
 	t.Run("handoff surfaces leave without exploring them", func(t *testing.T) {
-		if !isHandoffSurface("com.android.intentresolver", "com.android.intentresolver/.ChooserActivity") || !isHandoffSurface("com.example", "com.example/.ShareSheetActivity") {
+		if !isHandoffSurface("com.android.intentresolver", "com.android.intentresolver/.ChooserActivity", "") || !isHandoffSurface("com.example", "com.example/.ShareSheetActivity", shareSheetHierarchy) {
 			t.Fatal("share and chooser surfaces were not recognized")
 		}
-		if isHandoffSurface("com.example", "com.example/.MainActivity") || isHandoffSurface("com.example", "com.example/.ListActivity") || isHandoffSurface("com.example.share", "com.example.share/.MainActivity") {
+		if isHandoffSurface("com.example", "com.example/.MainActivity", "") || isHandoffSurface("com.example", "com.example/.SharedPreferencesEditorActivity", shareSheetHierarchy) || isHandoffSurface("com.example.share", "com.example.share/.MainActivity", "") ||
+			isHandoffSurface("com.example", "com.example/.ShareActivity", strings.Replace(shareSheetHierarchy, "true", "false", 1)) {
 			t.Fatal("ordinary pages were treated as handoff surfaces")
 		}
 	})
@@ -262,7 +410,7 @@ func TestSceneWhitebox(t *testing.T) {
 	t.Run("shell dialog backs once then force-stops once", func(t *testing.T) {
 		device := &scriptedDevice{}
 		manager := New(device, device, device)
-		loop := &runLoop{}
+		loop := &runLoop{launcherLookupDone: true, launcherComponent: purchaseActivity}
 		cold, err := manager.restartExhaustedTarget(context.Background(), Config{Package: "live.shorttv.apps"}, loop, purchaseActivity)
 		if err != nil || cold || loop.escapeAttempts != 1 {
 			t.Fatalf("cold=%v err=%v attempts=%d", cold, err, loop.escapeAttempts)
@@ -297,7 +445,18 @@ func TestStallSceneCatalog(t *testing.T) {
 	if !isAsyncStartupActivity("com.example/.SplashActivity") || !isAsyncStartupActivity("com.example/.LaunchActivity") {
 		t.Fatal("splash or launch page was not a startup page")
 	}
-	for pkg := range systemLauncherPackages {
+	for _, pkg := range []string{
+		"com.android.launcher", "com.android.launcher3", "com.google.android.apps.nexuslauncher",
+		"com.sec.android.app.launcher", "com.miui.home", "com.mi.android.globallauncher",
+		"com.huawei.android.launcher", "com.hihonor.android.launcher", "com.oppo.launcher",
+		"net.oneplus.launcher", "com.bbk.launcher2", "com.vivo.launcher",
+		"com.transsion.hilauncher", "com.transsion.xoslauncher", "com.transsion.itel.launcher",
+		"com.motorola.launcher3", "com.nothing.launcher", "com.lge.launcher2",
+		"com.lge.launcher3", "com.asus.launcher", "com.sonymobile.home",
+		"com.sonyericsson.home", "com.htc.launcher", "com.meizu.flyme.launcher",
+		"cn.nubia.launcher", "com.zte.mifavor.launcher", "com.zui.launcher",
+		"com.lenovo.launcher", "com.smartisanos.launcher", "com.blackshark.launcher",
+	} {
 		if !isHomePackage(pkg) {
 			t.Fatalf("system launcher %s was not treated as home", pkg)
 		}
@@ -325,17 +484,11 @@ func TestStallSceneCatalog(t *testing.T) {
 	if isHomeSurface("com.example", "com.example/.MainActivity") || isHomeSurface("com.example", "com.example/.MyLauncherActivity") || isHomeSurface("com.example", "com.example/.ChooserActivityLauncher") {
 		t.Fatal("launcher class name was classified from a package or a longer class name")
 	}
-	if coldStartAllowed("com.example/.MainActivity") || coldStartAllowed("com.example/.RoutingActivity") {
-		t.Fatal("shell class was allowed to use the gesture ladder")
-	}
-	if !coldStartAllowed("com.example.routingactivity/.ListActivity") || !coldStartAllowed("com.example/.ListActivity") || !coldStartAllowed("com.example/.startup.ui.VipPaywallActivity") {
-		t.Fatal("ordinary page was kept on the shell escape")
-	}
 	ad := "com.example/com.google.android.gms.ads.AdActivity"
-	if isHandoffSurface("com.example", ad) || !isKnownAdActivity(ad) || isAsyncStartupActivity(ad) {
+	if isHandoffSurface("com.example", ad, "") || !isKnownAdActivity(ad) || isAsyncStartupActivity(ad) {
 		t.Fatal("ad playback was classified as a stall surface")
 	}
-	if !isHandoffSurface("com.example", "com.example/.ShareActivity") || isAsyncStartupActivity("com.example/.ShareActivity") {
+	if !isHandoffSurface("com.example", "com.example/.ShareActivity", shareSheetHierarchy) || isAsyncStartupActivity("com.example/.ShareActivity") {
 		t.Fatal("share handoff was not recognized")
 	}
 	action, quietUntil := nextSurfaceRecovery(now, time.Time{})

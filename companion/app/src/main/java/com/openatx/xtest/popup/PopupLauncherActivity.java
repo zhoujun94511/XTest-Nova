@@ -49,8 +49,7 @@ public final class PopupLauncherActivity extends Activity {
     private void persistTarget() {
         String target = getIntent().getStringExtra("target_package");
         SharedPreferences settings = getSharedPreferences("nova", MODE_PRIVATE);
-        if (settings.getString("package", "").isEmpty()
-                && target != null
+        if (target != null
                 && target.matches("^[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)+$")) {
             settings.edit().putString("package", target).apply();
         }

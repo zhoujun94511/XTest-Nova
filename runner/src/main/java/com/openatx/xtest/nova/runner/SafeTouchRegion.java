@@ -32,6 +32,26 @@ final class SafeTouchRegion {
         return new int[]{x, y1, x, y2};
     }
 
+    // Both ends lie inside the visible node and outside the system gesture
+    // margins. Node and display bounds use exclusive right/bottom edges.
+    int[] scrollPath(int nodeLeft, int nodeTop, int nodeRight, int nodeBottom, boolean horizontal, boolean increasing) {
+        int xMin = Math.max(left, nodeLeft), xMax = Math.min(right, nodeRight);
+        int yMin = Math.max(top, nodeTop), yMax = Math.min(bottom, nodeBottom);
+        if (xMin >= xMax || yMin >= yMax) return null;
+        int low = horizontal ? xMin : yMin;
+        int high = (horizontal ? xMax : yMax) - 1;
+        if (low >= high) return null;
+        int inset = (high - low) / 5;
+        int start = increasing ? low + inset : high - inset;
+        int end = increasing ? high - inset : low + inset;
+        if (horizontal) {
+            int y = yMin + (yMax - yMin) / 2;
+            return new int[]{start, y, end, y};
+        }
+        int x = xMin + (xMax - xMin) / 2;
+        return new int[]{x, start, x, end};
+    }
+
     boolean contains(int x, int y) {
         return x >= left && x < right && y >= top && y < bottom;
     }
@@ -65,5 +85,23 @@ final class SafeTouchRegion {
         }
         if (!"r2c1".equals(region.zone(540, 1200)) || region.xPermille(540) != 500 || region.yPermille(1200) != 500)
             throw new AssertionError("normalized touch evidence is incorrect");
+        for (SafeTouchRegion display : new SafeTouchRegion[]{region, new SafeTouchRegion(2400, 1080, 420)}) {
+            for (boolean horizontal : new boolean[]{true, false}) {
+                int[] forward = display.scrollPath(0, 0, display.width, display.height, horizontal, false);
+                int[] backward = display.scrollPath(0, 0, display.width, display.height, horizontal, true);
+                if (!display.contains(forward[0], forward[1]) || !display.contains(forward[2], forward[3])
+                        || forward[0] != backward[2] || forward[1] != backward[3]
+                        || forward[2] != backward[0] || forward[3] != backward[1]
+                        || (horizontal ? forward[0] <= forward[2] : forward[1] <= forward[3]))
+                    throw new AssertionError("full-screen scroll used the system edge or the wrong direction");
+            }
+            int[] clipped = display.scrollPath(0, 110, display.left + 3, 118, true, true);
+            if (clipped == null || clipped[0] != display.left || clipped[2] != display.left + 2 ||
+                    clipped[1] < 110 || clipped[1] >= 118 || clipped[1] != clipped[3])
+                throw new AssertionError("small, clipped scroll container escaped its visible intersection");
+            if (display.scrollPath(0, 0, display.left, display.height, false, true) != null ||
+                    display.scrollPath(150, 150, 151, 200, true, true) != null)
+                throw new AssertionError("scroll dispatched without two distinct safe endpoints");
+        }
     }
 }

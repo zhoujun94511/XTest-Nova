@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.0 — 2026-12-08
+
+- On-device vision checks corner icons before PP-OCRv3 and leaves the models unloaded when a corner icon already answers the locate request.
+- Exploration, Runner, replay permission handling, monitor streaming, and the companion overlay keep their sessions responsive under concurrent status polling and shutdown.
+
 ## 0.30.1 — 2026-10-26
 
 - The web console starts and stops the phone overlay service. Remote quality changes keep one preview size. A finished performance session returns to the empty form on refresh, and the summary stays on the page that stopped it.

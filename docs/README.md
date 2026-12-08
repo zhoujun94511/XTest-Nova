@@ -76,6 +76,7 @@
 
 ## 当前计划与开放验收
 
+- [2026-11-24 全链路审计整改计划](plans/full-chain-audit-plan-20261124.md)及[逐项清单](todos/full-chain-audit-todo-20261124.md)
 - [剩余工作 Todo](todos/remaining-work-todo-20260909.md)
 - [覆盖优先探索计划](plans/coverage-first-exploration-plan-20260912.md)
 - [性能采集整改](todos/performance-audit-remediation-todo-20260912.md)

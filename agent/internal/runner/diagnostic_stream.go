@@ -18,10 +18,16 @@ const (
 	diagnosticLogTailBytes = 15 << 19 // 7.5 MiB
 )
 
+const sensitiveField = `\$?(?:access[_-]?token|advertising[_-]?id|anonymous[_-]?id|authorization|device[_-]?id|distinct[_-]?id|email|gaid|id[_-]?token|refresh[_-]?token|s[_-]?user[_-]?id|token|user[_-]?id)`
+
+const jsonNumber = `-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?`
+
 var (
-	sensitiveJSONPattern = regexp.MustCompile(`(?i)("\$?(?:access_token|advertising_id|anonymous_id|authorization|device_id|email|gaid|id_token|refresh_token|s_user_id|token|user_id)"\s*:\s*")[^"]*(")`)
-	sensitiveKVPattern   = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])(\$?(?:access_token|advertising_id|anonymous_id|authorization|device_id|email|gaid|id_token|refresh_token|s_user_id|token|user_id))=([^\s,&}\]]+)`)
-	bearerPattern        = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
+	sensitiveJSONPattern     = regexp.MustCompile(`(?i)("` + sensitiveField + `"\s*:\s*)(?:"(?:\\.|[^"\\])*(?:"|$)|` + jsonNumber + `)`)
+	sensitiveEmbeddedPattern = regexp.MustCompile(`(?i)(\\"` + sensitiveField + `\\"\s*:\s*)(?:\\"(?:[^"\\]|\\\\(?:\\.|[^"\\]))*(?:\\"|$)|` + jsonNumber + `)`)
+	sensitiveKVPattern       = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])(` + sensitiveField + `\s*=\s*)(?:\[REDACTED\]|"(?:\\.|[^"\\])*(?:"|$)|'[^']*(?:'|$)|[^\s,&}\]]+)`)
+	authorizationHeader      = regexp.MustCompile(`(?i)(\bauthorization\s*[:=]\s*)(?:basic|bearer)\s+[A-Za-z0-9._~+/=-]+`)
+	bearerPattern            = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+`)
 )
 
 type boundedLineLog struct {
@@ -65,17 +71,20 @@ func (b *boundedLineLog) value() (string, bool) {
 
 type scopedLogWriter struct {
 	mu          sync.Mutex
+	endedAt     time.Time
 	packageName string
 	pids        map[int]bool
 	death       []*regexp.Regexp
 	pending     []byte
 	log         boundedLineLog
+	anrBlock    anrLogBlock
+	incidents   *liveIncidentCapture
 }
 
 func newScopedLogWriter(packageName string, pids []int) *scopedLogWriter {
 	escaped := regexp.QuoteMeta(packageName)
 	writer := &scopedLogWriter{packageName: packageName, pids: map[int]bool{}, death: []*regexp.Regexp{
-		regexp.MustCompile(`(?i)Process\s+` + escaped + `(?:\S*)?\s+\(pid\s+(\d+)\)\s+has died`),
+		regexp.MustCompile(`(?i)Process\s+` + escaped + `(?::\S+)?\s+\(pid\s+(\d+)\)\s+has died`),
 		regexp.MustCompile(`(?i)(?:Process|Killing)\s+(\d+):` + escaped + `(?:[/:\s]|$)`),
 	}}
 	for _, pid := range pids {
@@ -110,8 +119,17 @@ func (w *scopedLogWriter) addLineLocked(line string) {
 	if line == "" {
 		return
 	}
-	pid, _ := logcatHeader(line)
-	containsPackage := strings.Contains(line, w.packageName)
+	pid, timestamp := logcatHeader(line)
+	if !w.endedAt.IsZero() && timestamp.After(w.endedAt) {
+		return
+	}
+	if w.incidents != nil {
+		w.incidents.observe(line)
+	}
+	if foreignLogSubject(line, w.packageName) {
+		return
+	}
+	containsPackage := filterPackageMention(line, w.packageName)
 	for _, pattern := range w.death {
 		if match := pattern.FindStringSubmatch(line); len(match) == 2 {
 			if dead, err := strconv.Atoi(match[1]); err == nil {
@@ -120,18 +138,12 @@ func (w *scopedLogWriter) addLineLocked(line string) {
 		}
 	}
 	if containsPackage {
-		for _, pattern := range []*regexp.Regexp{processPIDPattern, startPIDPattern, nativePIDPattern} {
-			if match := pattern.FindStringSubmatch(line); len(match) == 2 {
-				if discovered, err := strconv.Atoi(match[1]); err == nil && discovered > 0 {
-					w.pids[discovered] = true
-				}
-			}
-		}
-		if discovered := diagnosticEventPID(line); discovered > 0 {
+		if discovered := diagnosticPID(line, 0); discovered > 0 {
 			w.pids[discovered] = true
 		}
 	}
-	if !containsPackage && !w.pids[pid] {
+	reportKey, _ := w.anrBlock.observe(line, w.packageName)
+	if !containsPackage && !w.pids[pid] && reportKey == "" {
 		return
 	}
 	w.log.add(redactDiagnosticLine(line))
@@ -148,17 +160,25 @@ func (w *scopedLogWriter) snapshot() (string, bool) {
 }
 
 func redactDiagnosticLine(line string) string {
-	line = sensitiveJSONPattern.ReplaceAllString(line, `${1}[REDACTED]${2}`)
-	line = sensitiveKVPattern.ReplaceAllString(line, `${1}${2}=[REDACTED]`)
-	return bearerPattern.ReplaceAllString(line, "Bearer [REDACTED]")
+	line = authorizationHeader.ReplaceAllString(line, `${1}[REDACTED]`)
+	line = bearerPattern.ReplaceAllString(line, "Bearer [REDACTED]")
+	line = sensitiveEmbeddedPattern.ReplaceAllString(line, `${1}\"[REDACTED]\"`)
+	line = sensitiveJSONPattern.ReplaceAllString(line, `${1}"[REDACTED]"`)
+	return sensitiveKVPattern.ReplaceAllString(line, `${1}${2}[REDACTED]`)
 }
 
-type sessionLogCapture struct {
-	cancel context.CancelFunc
-	done   chan error
-	writer *scopedLogWriter
-	stderr *cappedBuffer
+type IncidentLog struct {
+	cancel    context.CancelFunc
+	done      chan error
+	writer    *scopedLogWriter
+	stderr    *cappedBuffer
+	stopOnce  sync.Once
+	logText   string
+	truncated bool
+	stopErr   error
 }
+
+type sessionLogCapture = IncidentLog
 
 func currentPackagePIDs(ctx context.Context, packageName string) []int {
 	pidContext, cancel := context.WithTimeout(ctx, time.Second)
@@ -177,11 +197,20 @@ func currentPackagePIDs(ctx context.Context, packageName string) []int {
 }
 
 func startSessionLogCapture(ctx context.Context, packageName string) (*sessionLogCapture, error) {
+	return StartIncidentLog(ctx, packageName, time.Now().UTC(), "", nil)
+}
+
+// StartIncidentLog streams the Android logs for one session. Supplying a source
+// enables event-time screenshots for confirmed failures of the target package.
+func StartIncidentLog(ctx context.Context, packageName string, startedAt time.Time, directory string, source ScreenshotSource) (*IncidentLog, error) {
 	if _, err := exec.LookPath("logcat"); err != nil {
 		return nil, err
 	}
 	streamContext, cancel := context.WithCancel(context.Background())
-	writer := newScopedLogWriter(packageName, currentPackagePIDs(ctx, packageName))
+	pids := currentPackagePIDs(ctx, packageName)
+	writer := newScopedLogWriter(packageName, pids)
+	writer.incidents = newLiveIncidentCapture(packageName, startedAt, directory, source, pids)
+	writer.incidents.collectANR = collectANRAttachments
 	stderr := &cappedBuffer{limit: 64 << 10}
 	command := exec.CommandContext(streamContext, "logcat", "-b", "all", "-v", "epoch", "-T", "1")
 	command.Stdout, command.Stderr = writer, stderr
@@ -195,9 +224,39 @@ func startSessionLogCapture(ctx context.Context, packageName string) (*sessionLo
 }
 
 func (s *sessionLogCapture) stop() (string, bool, error) {
+	return s.Stop()
+}
+
+// EndSession establishes the timestamp shared by the live writer and retained
+// Android sources. Buffered logcat lines from before this instant can drain.
+func (s *IncidentLog) EndSession() time.Time {
+	if s == nil {
+		return time.Now().UTC()
+	}
+	w := s.writer
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.endedAt.IsZero() {
+		w.endedAt = time.Now().UTC()
+	}
+	return w.endedAt
+}
+
+func (s *IncidentLog) Stop() (string, bool, error) {
 	if s == nil {
 		return "", false, errors.New("session log capture unavailable")
 	}
+	s.stopOnce.Do(func() {
+		s.logText, s.truncated, s.stopErr = s.stopStream()
+		if s.writer.incidents != nil {
+			s.writer.incidents.wait.Wait()
+			s.writer.incidents.slowFrame.close()
+		}
+	})
+	return s.logText, s.truncated, s.stopErr
+}
+
+func (s *IncidentLog) stopStream() (string, bool, error) {
 	var commandErr error
 	endedEarly := false
 	select {

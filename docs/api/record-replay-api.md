@@ -111,6 +111,20 @@ Unicode 文本会先聚焦可选坐标、全选并清空旧值，再通过隔离
 只有截图检查点及其本次回执证据完整时才为 `passed`，否则按实际情况输出 `failed` 或
 `not_tested`。
 
+### 从探索异常生成回归用例
+
+拉取的 Go 探索归档包含 `evidence.json`、`state.json`、`steps.json`、`receipts.json`、`graph.json` 及对应异常子目录时，可在仓库根目录运行以下命令。替换归档和异常目录名。输出文件为现有回放接口的请求体。
+
+```powershell
+go run -mod=vendor ./agent/cmd/incident-case -run <归档目录> -incident <异常目录名> -out replay-request.json
+```
+
+导出器校验文件哈希，以已记录的异常前点击为终点，沿连续的执行回执和页面转移反查最多 32 次可语义定位的普通点击。`-max-actions` 可缩短序列。中断、额外输入、恢复操作和无法复原的动作会截断可导出的前缀。异常时间没有对应输入、签名证据不足或最终控件无法定位时，命令报告原因。当前支持具有 `java-stack/v2` 签名的 Java 异常，ANR 和原生异常归档保留供诊断。
+
+在故障版本或待验证版本准备好相同的数据前置条件，将应用置于首个动作的 `target.activity` 和相应页面状态。把文件发给 `POST /v1/replays`。自带 `incidentCheckpoint` 的用例以原速度完整执行一轮，每次点击前核对目标 Activity 与唯一可见的语义控件。遇到歧义或页面不符，回放以 `target_not_ready` 结束。末次输入的回执确认执行后，按原异常延迟加 2 秒观察系统诊断，窗口最长 30 秒。
+
+`replay.json` 的 `incidentResult` 记录观察区间、签名和结果。`same_signature` 表示相同 Java 堆栈签名再次出现，`other_incident` 表示出现了其他可确认的异常，两者均判失败。`reached_without_observed_incident` 要求抵达并执行最后一个控件，观察窗口完成，异常诊断完整，且未观察到异常。只有本次窗口满足这些条件时判通过。缺少堆栈、采集不全、中途退出或输入未执行会保留为未确认。
+
 ## 用例动作
 
 ```json

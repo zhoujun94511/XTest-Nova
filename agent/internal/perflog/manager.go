@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -16,10 +15,10 @@ import (
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifacts"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/evidence"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 	novasystem "github.com/zhoujun94511/xtest-nova/agent/internal/system"
 )
 
-var packagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 var ErrRunning = errors.New("performance session already running")
 
 type Collector interface {
@@ -98,7 +97,7 @@ func (m *Manager) Start(ctx context.Context, packageName string) (State, error) 
 func (m *Manager) StartConfig(ctx context.Context, config Config) (State, error) {
 	m.operation.Lock()
 	defer m.operation.Unlock()
-	if !packagePattern.MatchString(config.Package) {
+	if !sessionpolicy.ValidPackage(config.Package) {
 		return m.State(), errors.New("invalid Android package name")
 	}
 	if config.Interval == 0 {
@@ -138,7 +137,13 @@ func (m *Manager) StartConfig(ctx context.Context, config Config) (State, error)
 			}
 		}()
 	}
-	sample, err := m.prepareSessionSample(ctx, collector, config.Package)
+	startupContext := ctx
+	if config.Duration > 0 {
+		var cancelStartup context.CancelFunc
+		startupContext, cancelStartup = context.WithDeadline(ctx, started.Add(config.Duration))
+		defer cancelStartup()
+	}
+	sample, err := m.prepareSessionSample(startupContext, collector, config.Package)
 	if err != nil {
 		return m.State(), err
 	}
@@ -147,6 +152,12 @@ func (m *Manager) StartConfig(ctx context.Context, config Config) (State, error)
 	if err != nil {
 		return m.State(), err
 	}
+	cleanupDir := true
+	defer func() {
+		if cleanupDir {
+			_ = os.RemoveAll(directory)
+		}
+	}()
 	path := filepath.Join(directory, "perf.csv")
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
 	if err != nil {
@@ -171,7 +182,14 @@ func (m *Manager) StartConfig(ctx context.Context, config Config) (State, error)
 		_ = file.Close()
 		return m.State(), err
 	}
-	runContext, cancel := context.WithCancel(context.Background())
+	cleanupDir = false
+	var runContext context.Context
+	var cancel context.CancelFunc
+	if config.Duration > 0 {
+		runContext, cancel = context.WithDeadline(context.Background(), started.Add(config.Duration))
+	} else {
+		runContext, cancel = context.WithCancel(context.Background())
+	}
 	done := make(chan struct{})
 	accumulator := newAccumulator()
 	accumulator.Add(sample)
@@ -180,7 +198,10 @@ func (m *Manager) StartConfig(ctx context.Context, config Config) (State, error)
 	m.state = State{Running: true, Identity: identity, Package: config.Package, StartedAt: &started, Rows: 1, IntervalSeconds: int(config.Interval.Seconds()), DurationSeconds: int(config.Duration.Seconds()), Path: filepath.ToSlash(path), SessionPath: sessionPath, SummaryPath: summaryPath, Last: &sample, PartialSamples: boolInt(len(sample.Errors) > 0)}
 	m.mu.Unlock()
 	releaseIdentity = false
-	go m.run(runContext, file, writer, config, collector, accumulator, directory, done)
+	go func() {
+		defer cancel()
+		m.run(runContext, file, writer, config, collector, accumulator, directory, done)
+	}()
 	return m.State(), nil
 }
 
@@ -252,13 +273,13 @@ func (m *Manager) run(ctx context.Context, file *os.File, writer *csv.Writer, co
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			if config.Duration > 0 && time.Since(*m.State().StartedAt) >= config.Duration {
+			if ctx.Err() != nil {
 				return
 			}
 			sampleContext, cancel := context.WithTimeout(ctx, 15*time.Second)
 			sample, err := collector.Performance(sampleContext, config.Package)
 			cancel()
-			if err != nil && ctx.Err() != nil {
+			if ctx.Err() != nil {
 				return
 			}
 			if err != nil {
@@ -376,6 +397,10 @@ func writeSample(writer *csv.Writer, at time.Time, sample novasystem.Performance
 	if sample.Battery.CurrentMA != nil {
 		current = strconv.FormatFloat(*sample.Battery.CurrentMA, 'f', 2, 64)
 	}
+	temperature := ""
+	if sample.Battery.Temperature != nil {
+		temperature = strconv.FormatFloat(*sample.Battery.Temperature, 'f', 1, 64)
+	}
 	errorsJSON, _ := json.Marshal(sample.Errors)
 	jankCount, jankRate := "", ""
 	if sample.Frame != nil && sample.MetricStates["jank"].State != "idle" {
@@ -394,7 +419,7 @@ func writeSample(writer *csv.Writer, at time.Time, sample novasystem.Performance
 		at.UTC().Format(time.RFC3339Nano), strconv.Itoa(sample.CPU.PID),
 		appCPU, coreCPU, systemCPU,
 		strconv.Itoa(memory), optionalMemory(sample.Memory, "java heap"), optionalMemory(sample.Memory, "native heap"), optionalMemory(sample.Memory, "graphics"), optionalMemory(sample.Memory, "private other"), fps, renderFPS, jankCount, jankRate, gpu, current, sample.Battery.Status, strconv.Itoa(sample.Battery.Level),
-		strconv.FormatFloat(sample.Battery.Temperature, 'f', 1, 64), strconv.FormatInt(sample.Network.Rx, 10), strconv.FormatInt(sample.Network.Tx, 10), rxRate, txRate, strconv.FormatInt(sample.Network.RateWindowMillis, 10), optionalTime(sample.Network.RateSampledAt), sample.Network.Scope,
+		temperature, strconv.FormatInt(sample.Network.Rx, 10), strconv.FormatInt(sample.Network.Tx, 10), rxRate, txRate, strconv.FormatInt(sample.Network.RateWindowMillis, 10), optionalTime(sample.Network.RateSampledAt), sample.Network.Scope,
 		sample.Sources["fps"], sample.Sources["renderRate"], sample.Sources["gpu"], sample.Sources["network"], strconv.FormatInt(sample.CollectionDurationMillis, 10), string(errorsJSON), string(statesJSON),
 	})
 }

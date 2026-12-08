@@ -20,7 +20,7 @@
 ```powershell
 .\tests\e2e\validate-runner.ps1 -Serial <设备序列号>
 .\tests\e2e\validate-device-matrix.ps1 -Serial @('<设备1>','<设备2>')
-.\tests\e2e\validate-exploration-golden.ps1 -Baseline <基线报告> -Candidate <候选报告>
+.\tests\e2e\validate-exploration-golden.ps1 -ScenarioFile <场景文件> -BaselineReport <基线报告> -CandidateReport <候选报告>
 ```
 
 仓库级源码、竞态和发布门禁仍位于 [`scripts/`](../scripts/README.md)：
@@ -34,3 +34,18 @@ go test ./agent/...
 真机脚本默认从根目录 `dist/` 读取已构建产物，并将输出写入
 `tests/reports/`。测试退出时必须清理自身创建的设备文件、端口转发、进程和
 临时应用，不得覆盖用户已有组件。
+
+## 从首页发现深层故障
+
+独立的 Discovery 夹具使用两个归档入口和一个可以继续深入的项目入口。归档入口通向同一耗尽页。项目入口可进入记录页，点击记录会产生可核对堆栈的 Java 异常。子 Activity 均不导出。用 `fixtures/validation-app/build.ps1 -Discovery` 和现有签名参数构建并安装 `xtest-nova-discovery.apk`，在目标设备部署待测 Agent 并启动服务。
+
+```powershell
+.\tests\e2e\run-blind-discovery.ps1 -Serial <序列号> -OutputDir <本轮目录> -Seeds @(41,73) -DurationSeconds 90
+python tests/e2e/run-discovery-monkey.py --serial <同一序列号> --out <新的Monkey目录> --seconds 90 --seeds 41 73
+```
+
+Nova 的脚本通过主入口启动目标，保留同版本 Agent 的活动历史，以 350 毫秒间隔运行。每个种子都必须从首页执行到两跳后的记录页，并有相同测试故障对应的步骤回执、系统事件和已归档堆栈。输出的 `discovery-summary.json` 包含逐种子的首次到达步数、Activity 跳数、首次检出耗时、异常签名和实际停止原因。可用 `validate-blind-discovery.py --help` 查看离线重算参数。严格模式会检查同种测试条件、设备、夹具 APK 和 Agent 哈希。旧归档可在缺少设备元数据时单独复算。
+
+Android Monkey 使用相同夹具、种子、启动方式、动作间隔和时限，按系统 Activity 记录与 Monkey 捕获的异常堆栈独立计量。两种引擎使用各自的随机事件算法。报告按相同种子配对，不要求它们产生相同操作。
+
+可用同一构建脚本的 `-DiscoveryFixed` 生成修复版 `xtest-nova-discovery-fixed.apk`。从故障版归档用 `go run ./agent/cmd/incident-case -run <归档目录> -incident <异常子目录> -out <用例文件>` 导出回放请求。分别在故障版和修复版上恢复用例要求的起始页，向 `POST /v1/replays` 提交同一用例，核对动作回执及 `incidentResult`。修复版的末步在同一记录页显示 `Record opened`，可用界面层级确认到达原故障点。

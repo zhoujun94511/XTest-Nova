@@ -77,7 +77,11 @@ $fpsQualified = $null
 $fpsSamples = $null
 if ($PerformanceCsvPath -and (Test-Path -LiteralPath $PerformanceCsvPath)) {
     $rows = @(Import-Csv -LiteralPath $PerformanceCsvPath)
-    $fpsValues = @($rows | ForEach-Object { if ($_.fps -ne '') { [double]$_.fps } })
+    $fpsValues = @($rows | ForEach-Object {
+        $value = 0.0
+        if ([double]::TryParse([string]$_.fps, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$value) -and
+            $value -ge 0 -and -not [double]::IsInfinity($value)) { $value }
+    })
     $fpsSamples = $fpsValues.Count
     $fpsQualified = @($fpsValues | Where-Object { $_ -ge 20.0 }).Count
 }
@@ -118,7 +122,7 @@ $acceptance = @{
     hardRestartReductionPass = ($ScenarioLabel -ne 'game') -or ($null -eq $restartReduction) -or ($restartReduction -ge $minReduction)
     externalRatePass         = ($ScenarioLabel -ne 'game') -or ($externalRate -le $maxExternal)
     crashFreePass            = ([int]$run.crashCount -eq 0 -and [int]$run.anrCount -eq 0 -and [int]$run.nativeCrashCount -eq 0)
-    fpsPass                  = ($ScenarioLabel -ne 'game') -or ($DeviceLabel -ne 'android15') -or ($null -eq $fpsQualified) -or ($fpsQualified -ge $minFpsQualified)
+    fpsPass                  = ($ScenarioLabel -ne 'game') -or ($DeviceLabel -ne 'android15') -or ($fpsSamples -gt 0 -and $fpsQualified -ge $minFpsQualified)
 }
 
 $summary = [ordered]@{

@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/platform"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 type HierarchyProvider interface {
@@ -144,7 +144,14 @@ func (m *Manager) scan(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	document, err := m.hierarchy.Hierarchy(ctx)
+	var document string
+	if cancelable, ok := m.hierarchy.(interface {
+		HierarchyCancelable(context.Context) (string, error)
+	}); ok {
+		document, err = cancelable.HierarchyCancelable(ctx)
+	} else {
+		document, err = m.hierarchy.Hierarchy(ctx)
+	}
 	if err != nil {
 		return err
 	}
@@ -195,21 +202,12 @@ func matches(document, required string) bool {
 	return required == "" || strings.Contains(document, required)
 }
 
-var boundsPattern = regexp.MustCompile(`\[(\d+),(\d+)]\[(\d+),(\d+)]`)
-
 func center(bounds string) (int, int, bool) {
-	match := boundsPattern.FindStringSubmatch(bounds)
-	if len(match) != 5 {
+	l, t, r, b, ok := sessionpolicy.ParseBounds(bounds)
+	if !ok {
 		return 0, 0, false
 	}
-	var v [4]int
-	for i := range v {
-		v[i], _ = strconv.Atoi(match[i+1])
-	}
-	if v[2] <= v[0] || v[3] <= v[1] {
-		return 0, 0, false
-	}
-	return (v[0] + v[2]) / 2, (v[1] + v[3]) / 2, true
+	return (l + r) / 2, (t + b) / 2, true
 }
 func (m *Manager) tap(ctx context.Context, bounds string) bool {
 	x, y, ok := center(bounds)

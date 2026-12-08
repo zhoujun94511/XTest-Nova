@@ -13,10 +13,11 @@ try {
     $arguments=@('test','-race')
     $runningOnWindows=$env:OS-eq'Windows_NT'
     if($runningOnWindows){
-        $gcc='D:\Programs\msys64\ucrt64\bin\gcc.exe'
-        if(-not(Test-Path -LiteralPath $gcc)){throw "Windows race tests require MSYS2 UCRT64 GCC: $gcc"}
-        $env:CC=$gcc
-        $env:PATH="$(Split-Path -Parent $gcc);$env:PATH"
+        $compilerName=if($previousCC){$previousCC}else{'gcc'}
+        $compiler=Get-Command -Name $compilerName -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if(-not $compiler){throw "Windows race tests require a MinGW-w64 C compiler. Set CC to its executable or add gcc to PATH. Requested compiler: $compilerName"}
+        $env:PATH="$(Split-Path -Parent $compiler.Source);$env:PATH"
+        $env:CC=$compiler.Name
         # Go's Windows ThreadSanitizer reserves a fixed shadow-memory range.
         # Disable ASLR only for temporary race-test binaries to avoid error 87
         # address collisions; production artifacts are not built by this script.

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -15,17 +16,30 @@ import (
 )
 
 func (m *Manager) captureEvent(generation uint64, at time.Time, event touchreader.Event) {
+	m.mu.Lock()
+	pkg, width, height := m.current.Package, m.current.RecordedWidth, m.current.RecordedHeight
+	rotation := m.recordRotation
+	m.mu.Unlock()
+	// getevent reports natural touch-panel axes; cases store display-relative points.
+	switch rotation {
+	case 1:
+		event.XP, event.YP = event.YP, 1-event.XP
+	case 2:
+		event.XP, event.YP = 1-event.XP, 1-event.YP
+	case 3:
+		event.XP, event.YP = 1-event.YP, event.XP
+	}
 	var observed *ActionTarget
 	if event.Operation == "d" && m.hierarchy != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		document, err := m.hierarchy.Hierarchy(ctx)
-		cancel()
 		if err == nil {
-			m.mu.Lock()
-			width, height := m.current.RecordedWidth, m.current.RecordedHeight
-			m.mu.Unlock()
-			observed = targetAt(document, event.XP, event.YP, width, height)
+			observed = targetAt(document, pkg, event.XP, event.YP, width, height)
+			if source, ok := m.foreground.(activitySource); ok && observed != nil {
+				observed.Activity, _ = source.ForegroundActivity(ctx)
+			}
 		}
+		cancel()
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -46,7 +60,12 @@ func (m *Manager) captureEvent(generation uint64, at time.Time, event touchreade
 	if event.Operation == "u" {
 		delete(m.pendingTargets, event.Index)
 	}
-	m.appendActionsLocked(actions...)
+	if err := m.appendActionsLocked(actions...); err != nil {
+		m.recording.Error = err.Error()
+		if m.recordCancel != nil {
+			m.recordCancel()
+		}
+	}
 	m.recording.Actions = len(m.current.Actions)
 }
 
@@ -54,11 +73,19 @@ func (m *Manager) recordingPendingLocked() bool {
 	return m.current.SchemaVersion != "" && m.recording.Path == ""
 }
 
-func (m *Manager) appendActionsLocked(actions ...Action) {
+func (m *Manager) appendActionsLocked(actions ...Action) error {
 	changed := false
 	for _, action := range actions {
 		if m.excluded != nil && actionStartsInside(action, *m.excluded) {
 			continue
+		}
+		count := len(m.current.Actions)
+		lastOffset := int64(-1)
+		if count > 0 {
+			lastOffset = m.current.Actions[count-1].OffsetMillis
+		}
+		if err := action.validate(count, lastOffset, false); err != nil {
+			return err
 		}
 		if action.Type == "tap" && len(m.current.Actions) > 0 {
 			previous := &m.current.Actions[len(m.current.Actions)-1]
@@ -69,6 +96,9 @@ func (m *Manager) appendActionsLocked(actions ...Action) {
 				continue
 			}
 		}
+		if count >= maxRecordingActions {
+			return fmt.Errorf("recording is limited to %d actions", maxRecordingActions)
+		}
 		m.current.Actions = append(m.current.Actions, action)
 		changed = true
 	}
@@ -77,6 +107,7 @@ func (m *Manager) appendActionsLocked(actions ...Action) {
 			m.recording.Error = "recording draft: " + err.Error()
 		}
 	}
+	return nil
 }
 
 func actionStartsInside(action Action, bounds Bounds) bool {
@@ -117,7 +148,9 @@ func (m *Manager) AppendText(ctx context.Context, text string, focus *Point) (Ca
 	} else if point, ok := m.lastFocusPointLocked(); ok {
 		action.Focus, action.Start = true, point
 	}
-	m.appendActionsLocked(action)
+	if err := m.appendActionsLocked(action); err != nil {
+		return cloneCase(m.current), err
+	}
 	m.recording.Actions = len(m.current.Actions)
 	return cloneCase(m.current), nil
 }
@@ -155,7 +188,9 @@ func (m *Manager) AppendKey(ctx context.Context, keyCode int) (Case, error) {
 	if m.recordGeneration != generation || !m.recording.Running || m.recording.StartedAt == nil {
 		return cloneCase(m.current), errors.New("recording session changed while appending key")
 	}
-	m.appendActionsLocked(Action{Type: "key", OffsetMillis: time.Since(*m.recording.StartedAt).Milliseconds(), KeyCode: keyCode})
+	if err := m.appendActionsLocked(Action{Type: "key", OffsetMillis: time.Since(*m.recording.StartedAt).Milliseconds(), KeyCode: keyCode}); err != nil {
+		return cloneCase(m.current), err
+	}
 	m.recording.Actions = len(m.current.Actions)
 	return cloneCase(m.current), nil
 }
@@ -196,8 +231,11 @@ func (m *Manager) AppendScreenshotAssertion(ctx context.Context, maxDistance int
 	if err = writeBytesAtomic(assetPath, data); err != nil {
 		return cloneCase(m.current), err
 	}
+	if err = m.appendActionsLocked(Action{Type: "assert_screenshot", OffsetMillis: time.Since(*m.recording.StartedAt).Milliseconds(), ScreenshotHash: hash, MaxHashDistance: maxDistance, ReferencePath: referencePath}); err != nil {
+		_ = os.Remove(assetPath)
+		return cloneCase(m.current), err
+	}
 	m.recordingAssets[referencePath] = append([]byte(nil), data...)
-	m.appendActionsLocked(Action{Type: "assert_screenshot", OffsetMillis: time.Since(*m.recording.StartedAt).Milliseconds(), ScreenshotHash: hash, MaxHashDistance: maxDistance, ReferencePath: referencePath})
 	m.recording.Actions = len(m.current.Actions)
 	return cloneCase(m.current), nil
 }

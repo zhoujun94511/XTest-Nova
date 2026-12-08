@@ -50,6 +50,64 @@ func TestStuckStateLeavesByBackThenColdStart(t *testing.T) {
 	}
 }
 
+func TestStuckNeedsConsecutiveActionsInOneVisit(t *testing.T) {
+	const activity = "com.example/.MainActivity"
+	m := New(nil, nil, nil)
+	loop := &runLoop{pending: -1}
+	page := Analysis{Fingerprint: "page", Actions: []Action{{ID: "open", Type: "tap"}}}
+	other := Analysis{Fingerprint: "other", Actions: []Action{{ID: "edit", Type: "input"}}}
+	config := Config{Package: "com.example"}
+	record := func(source string, destination *Analysis) {
+		t.Helper()
+		if source != "" {
+			m.steps = append(m.steps, Step{Number: len(m.steps) + 1, From: source, Action: Action{Type: "tap", ID: "open"}})
+			loop.pending = len(m.steps) - 1
+		}
+		m.recordPageLocked(config, destination, activity, loop)
+	}
+	record("", &page)
+	record("page", &page)
+	record("page", &other)
+	record("other", &page)
+	record("page", &page)
+	if loop.noProgress != 1 || loop.stuckReady {
+		t.Fatal("revisiting a page inherited the previous visit's no-op")
+	}
+	record("page", &page)
+	if !pageIsStuck(loop, activity, semanticStateKey(page, activity)) ||
+		pageIsStuck(loop, activity, semanticStateKey(other, activity)) || !pageIsStuck(loop, activity, "") {
+		t.Fatal("a confirmed stall did not respect page identity or the activity fallback")
+	}
+	record("", &other)
+	record("", &page)
+	if loop.noProgress != 0 || loop.stuckReady {
+		t.Fatal("a passive page transition retained the stall")
+	}
+}
+
+func TestRecoveryBreaksStuckWindow(t *testing.T) {
+	const activity = "com.example/.Screen"
+	for _, boundary := range []string{"external", "relaunch"} {
+		t.Run(boundary, func(t *testing.T) {
+			loop := &runLoop{}
+			loop.observeRecoveryFocus("com.example", activity)
+			noteSemanticProgress(loop, "A", activity, false)
+			noteSemanticProgress(loop, "A", activity, false)
+			loop.stuckBackSent = "A"
+			if boundary == "external" {
+				loop.observeRecoveryFocus("external.example", "")
+				loop.observeRecoveryFocus("com.example", activity)
+			} else {
+				armStartupHold(loop, time.Now())
+			}
+			noteSemanticProgress(loop, "A", activity, false)
+			if loop.stuckReady || loop.stuckBackSent != "" || loop.noProgress != 1 {
+				t.Fatalf("%s left stale stall or sent-back evidence", boundary)
+			}
+		})
+	}
+}
+
 func TestStuckOnboardingReturnsToOrdinaryExploration(t *testing.T) {
 	manager := New(nil, nil, nil)
 	now := time.Now().UTC()
@@ -60,9 +118,17 @@ func TestStuckOnboardingReturnsToOrdinaryExploration(t *testing.T) {
 	if err := policy.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	loop := &runLoop{stuckReady: true, stuckActivity: "com.example/.MainActivity", specialAttempts: map[string]int{}}
+	special, found, err := inspectSpecialActivity(hierarchy, "com.example", "com.example", "com.example/.MainActivity", policy)
+	if err != nil || !found || special.Kind != "onboarding" {
+		t.Fatalf("missing onboarding scene: %+v, %v", special, err)
+	}
+	loop := &runLoop{specialAttempts: map[string]int{"onboarding|" + special.Fingerprint: policy.MaxAttempts}}
 	signal := manager.handleSpecialScene(context.Background(), Config{Package: "com.example", DurationSeconds: 60, SpecialHandling: policy}, loop, "com.example", "com.example/.MainActivity", "", hierarchy)
-	if signal != loopNext || manager.state.StopReason != "" {
+	if signal != loopNext || manager.state.StopReason != "" || !loop.stuckReady || loop.stuckOnboardingScene != special.Fingerprint {
 		t.Fatalf("signal=%v reason=%s", signal, manager.state.StopReason)
+	}
+	loop.observeStuckPage("com.example/.MainActivity", "ordinary-fingerprint")
+	if !pageIsStuck(loop, "com.example/.MainActivity", "ordinary-fingerprint") || pageIsStuck(loop, "com.example/.MainActivity", "another-fingerprint") {
+		t.Fatal("onboarding exhaustion escaped its semantic page")
 	}
 }

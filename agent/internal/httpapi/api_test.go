@@ -1,19 +1,25 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/zhoujun94511/xtest-nova/agent/internal/automation"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/configstore"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/contract"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/device"
@@ -127,7 +133,10 @@ func (staticPerformanceCollector) Performance(context.Context, string) (novasyst
 
 type recordingExecutor struct{}
 
-func (recordingExecutor) Run(context.Context, string, ...string) (string, error) {
+func (recordingExecutor) Run(_ context.Context, name string, _ ...string) (string, error) {
+	if name == "dumpsys" {
+		return "SurfaceOrientation: 0", nil
+	}
 	return "Physical size: 1080x2400", nil
 }
 
@@ -767,9 +776,9 @@ func TestConsoleUsesResponsiveDiagnosticsWorkbench(t *testing.T) {
 
 func TestConsoleIncludesLifecycleBoundScrcpyRemoteControl(t *testing.T) {
 	files := map[string][]string{
-		"web/index.html":       {`data-view="remote"`, `id="remote-canvas"`, `remote-control.js`, `data-remote-key="3"`},
+		"web/index.html":                {`data-view="remote"`, `id="remote-canvas"`, `remote-control.js`, `data-remote-key="3"`},
 		"web/assets/css/components.css": {".remote-stage canvas { display: block; flex: 0 0 auto; width: auto; min-width: 0; max-width: 100%; height: 100%; min-height: 0;", ".input-unit span { flex: 0 0 auto; padding-right: 11px; color: var(--text-muted); white-space: nowrap; }"},
-		"web/assets/js/app.js": {"Remote.activate()", "Remote.deactivate()", "Remote.configure({toast})"},
+		"web/assets/js/app.js":          {"Remote.activate()", "Remote.deactivate()", "Remote.configure({toast})"},
 		"web/assets/js/remote-control.js": {
 			"/scrcpy/screen/", "/scrcpy/control/original", "new VideoDecoder", "EncodedVideoChunk", "if (videoSocket !== screen) return;", "正在切换到", "replaceScreen();", "performance.now()", "fitPreview(this.canvas);",
 			"pointerdown", "pointermove", "pointerup", "read-clipboard", "requestFullscreen",
@@ -820,6 +829,10 @@ func TestLegacyMonkeyRequest(t *testing.T) {
 }
 func TestEmbeddedConsole(t *testing.T) {
 	api := New(fakeDevice{}, &fakeRunner{}, configstore.NewEmpty(t.TempDir()+"/config.json"), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, "", false)
+	index, err := os.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, path := range []string{
 		"/",
 		"/assets/css/foundation.css",
@@ -851,6 +864,9 @@ func TestEmbeddedConsole(t *testing.T) {
 			t.Fatalf("%s returned %d", path, response.Code)
 		}
 		if path == "/" {
+			if !bytes.Equal(response.Body.Bytes(), index) || response.Header().Get("Content-Encoding") != "" {
+				t.Fatal("console response must serve the original index HTML byte-for-byte")
+			}
 			for _, marker := range []string{"随机遍历", "智能探索", `id="runner-duration"`, `id="runner-interval"`, `id="runner-low-battery"`, `data-action="runner-start"`, `id="exploration-duration"`, `id="exploration-interval"`, `id="exploration-low-battery"`, `data-action="exploration-start"`, `data-action="exploration-preview"`} {
 				if !strings.Contains(response.Body.String(), marker) {
 					t.Fatalf("console is missing %q", marker)
@@ -1005,6 +1021,31 @@ func TestConsoleAuthStatusAndSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestConsoleAssetsMatchSource(t *testing.T) {
+	api := New(fakeDevice{}, &fakeRunner{}, configstore.NewEmpty(t.TempDir()+"/config.json"), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, "", false)
+	handler := api.Primary()
+	for route, files := range map[string][]string{
+		"/assets/css/components.css": {"css/components.css"},
+		"/app.css":                   {"css/foundation.css", "css/shell.css", "css/components.css"},
+		"/assets/js/performance.js":  {"js/performance.js"},
+	} {
+		var want []byte
+		for _, name := range files {
+			source, err := os.ReadFile(filepath.Join("web", "assets", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want = append(want, source...)
+			want = append(want, '\n')
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, route, nil))
+		if response.Code != http.StatusOK || response.Header().Get("Content-Type") != mime.TypeByExtension(filepath.Ext(route)) || !bytes.Equal(response.Body.Bytes(), want) {
+			t.Errorf("%s status=%d, content type=%q, got %d bytes, expected %d", route, response.Code, response.Header().Get("Content-Type"), response.Body.Len(), len(want))
+		}
+	}
+}
+
 func TestJSONRPCProxyRejectsOversizedResponseWithoutTruncatingSuccess(t *testing.T) {
 	response := &http.Response{
 		StatusCode: http.StatusOK,
@@ -1112,6 +1153,58 @@ func (f *countingRunner) Start(c runner.RunConfig) (runner.State, error) {
 
 type idleCapture struct{}
 
+type failingHierarchy struct {
+	Automation
+	err error
+}
+
+func (f failingHierarchy) Hierarchy(context.Context) (string, error) { return "", f.err }
+func (f failingHierarchy) CheckHierarchyReady(context.Context) error { return f.err }
+
+func TestHierarchyErrorResponses(t *testing.T) {
+	const preview = `{"package":"com.example.app"}`
+	const start = `{"package":"com.example.app","requestId":"preflight","engine":"exploration","durationSeconds":60,"throttleMillis":500}`
+	const graphStart = `{"package":"com.example.app","requestId":"preflight","durationSeconds":60,"execute":true}`
+	for _, route := range []struct {
+		path, method, body string
+		defaultStatus      int
+	}{
+		{"/v1/hierarchy/raw", http.MethodGet, "", http.StatusInternalServerError},
+		{"/v1/exploration/preview", http.MethodPost, preview, http.StatusConflict},
+		{"/v1/exploration/sessions", http.MethodPost, graphStart, http.StatusConflict},
+		{"/v1/monkey/runs/current", http.MethodPost, start, http.StatusConflict},
+	} {
+		for _, tc := range []struct {
+			name, code string
+			err        error
+			status     int
+		}{
+			{"disconnected", "ui_automation_disconnected", fmt.Errorf("provider: %w", automation.ErrUiAutomationDisconnected), http.StatusServiceUnavailable},
+			{"other", "", errors.New("unrelated capture failure"), route.defaultStatus},
+		} {
+			t.Run(route.path+"/"+tc.name, func(t *testing.T) {
+				source := failingHierarchy{err: tc.err}
+				api := &API{automation: source, explorer: exploration.New(source, fakeDevice{}, idleExecutor{}), runner: &fakeRunner{}}
+				response := httptest.NewRecorder()
+				api.Primary().ServeHTTP(response, httptest.NewRequest(route.method, route.path, strings.NewReader(route.body)))
+				var body struct {
+					Success bool
+					Error   string
+					Code    string
+				}
+				if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || response.Code != tc.status || body.Success || body.Code != tc.code || !strings.Contains(body.Error, tc.err.Error()) {
+					t.Fatalf("HTTP %d body=%s err=%v", response.Code, response.Body.String(), err)
+				}
+			})
+		}
+	}
+}
+
+type idleExecutor struct{}
+
+func (idleExecutor) Run(context.Context, string, ...string) (string, error)      { return "", nil }
+func (idleExecutor) RunBytes(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+
 func (idleCapture) Hierarchy(context.Context) (string, error) {
 	return "", errors.New("not captured")
 }
@@ -1121,7 +1214,7 @@ func (idleCapture) ForegroundPackage(context.Context) (string, error) {
 
 func TestTraversalFormsCallTheirOwnEngines(t *testing.T) {
 	runs := &countingRunner{}
-	explorer := exploration.New(idleCapture{}, idleCapture{}, nil)
+	explorer := exploration.New(idleCapture{}, idleCapture{}, idleExecutor{})
 	api := New(fakeDevice{}, runs, configstore.NewEmpty(t.TempDir()+"/config.json"), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, explorer, nil, "", false)
 	t.Cleanup(func() { _, _ = explorer.Stop(context.Background()) })
 	runnerBody := `{"package":"com.example.app","engine":"runner","durationSeconds":60,"throttleMillis":500,"renderFallbackMode":"bounded","lowBatteryExit":true,"minBatteryPercent":15,"activityMode":"none"}`
@@ -1148,7 +1241,7 @@ func TestTraversalFormsCallTheirOwnEngines(t *testing.T) {
 	}
 	waitUntilIdle(t, explorer)
 	direct := httptest.NewRecorder()
-	api.startExploration(direct, httptest.NewRequest(http.MethodPost, "/v1/exploration/sessions", strings.NewReader(`{"package":"com.example.app","durationSeconds":60,"intervalMillis":500,"execute":true,"enableScroll":true,"enableBacktrack":true,"recoverPopups":true,"activityMode":"none","renderFallbackMode":"bounded","lowBatteryExit":true,"minBatteryPercent":15}`)))
+	api.startExploration(direct, httptest.NewRequest(http.MethodPost, "/v1/exploration/sessions", strings.NewReader(`{"requestId":"direct-exploration","package":"com.example.app","durationSeconds":60,"intervalMillis":500,"execute":true,"enableScroll":true,"enableBacktrack":true,"recoverPopups":true,"activityMode":"none","renderFallbackMode":"bounded","lowBatteryExit":true,"minBatteryPercent":15}`)))
 	if direct.Code != http.StatusAccepted || runs.starts != 1 || !strings.Contains(direct.Body.String(), `"running":true`) {
 		t.Fatalf("exploration start code=%d starts=%d body=%s", direct.Code, runs.starts, direct.Body.String())
 	}
@@ -1181,6 +1274,63 @@ func TestIdleRunnerStopLeavesTheOtherSessionAlone(t *testing.T) {
 	}
 }
 
+func TestExplorationHTTPConfigDigestAndDefaults(t *testing.T) {
+	const common = `"package":"com.example.app","durationSeconds":60,"requireFullDuration":true,"seed":11,"renderFallbackMode":"bounded","businessActivities":["com.example.app/.SavedEntry"],"businessPrerequisites":{"com.example.app/.SavedEntry":"requires saved data"}`
+	unique := map[string]bool{}
+	for _, tc := range []struct {
+		name, switches string
+		want           [3]bool
+	}{
+		{"omitted", "", [3]bool{true, true, true}},
+		{"disabled", `,"enableScroll":false,"enableBacktrack":false,"recoverPopups":false`, [3]bool{}},
+		{"mixed", `,"enableBacktrack":false`, [3]bool{true, false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var digest string
+			for _, entry := range []struct{ path, fields string }{
+				{"/v1/exploration/sessions", `,"execute":true,"intervalMillis":250`},
+				{"/v1/monkey/runs/current", `,"engine":"exploration","throttleMillis":250`},
+			} {
+				explorer := exploration.New(idleCapture{}, idleCapture{}, idleExecutor{})
+				explorer.SetArtifactRoot(t.TempDir())
+				api := &API{explorer: explorer, runner: &fakeRunner{}}
+				t.Cleanup(func() { waitUntilIdle(t, explorer) })
+				body := "{" + common + tc.switches + entry.fields + "}"
+				result := httptest.NewRecorder()
+				api.Primary().ServeHTTP(result, httptest.NewRequest(http.MethodPost, entry.path, strings.NewReader(body)))
+				var state exploration.State
+				if err := json.Unmarshal(result.Body.Bytes(), &state); err != nil || result.Code != http.StatusAccepted {
+					t.Fatalf("start %s HTTP %d: %s (decode %v)", entry.path, result.Code, result.Body, err)
+				}
+				if flags := [3]bool{state.EnableScroll, state.EnableBacktrack, state.RecoverPopups}; flags != tc.want || state.ConfigDigest == "" {
+					t.Fatalf("%s switches=%v digest=%q", entry.path, flags, state.ConfigDigest)
+				}
+				if digest != "" && digest != state.ConfigDigest {
+					t.Fatalf("digest mismatch across entrances %s / %s", digest, state.ConfigDigest)
+				}
+				digest = state.ConfigDigest
+				waitUntilIdle(t, explorer)
+				final := explorer.State()
+				content, err := os.ReadFile(filepath.Join(final.ArtifactDir, "state.json"))
+				var archived exploration.State
+				if err != nil || json.Unmarshal(content, &archived) != nil || archived.ConfigDigest != digest ||
+					archived.Config == nil || !archived.Config.RequireFullDuration ||
+					[3]bool{archived.EnableScroll, archived.EnableBacktrack, archived.RecoverPopups} != tc.want {
+					t.Fatalf("%s archived config differs from accepted config: %s err=%v", entry.path, content, err)
+				}
+				if archived.BusinessCoverage == nil || archived.BusinessCoverage.Declared != 1 ||
+					archived.BusinessCoverage.Prerequisites["com.example.app/.SavedEntry"] != "requires saved data" {
+					t.Fatalf("%s dropped business scope during start or finalization: %+v", entry.path, archived.BusinessCoverage)
+				}
+			}
+			if unique[digest] {
+				t.Fatalf("different flags have same digest %q", digest)
+			}
+			unique[digest] = true
+		})
+	}
+}
+
 func waitUntilIdle(t *testing.T, explorer *exploration.Manager) {
 	t.Helper()
 	_, _ = explorer.Stop(context.Background())
@@ -1193,4 +1343,58 @@ func waitUntilIdle(t *testing.T, explorer *exploration.Manager) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("exploration did not become idle: %+v", explorer.State())
+}
+
+func TestMonkeyGestureRequiresSessionOptionAndToken(t *testing.T) {
+	runs := &fakeRunner{controlToken: "active-token", state: runner.State{Running: true, Package: "com.example.app"}}
+	api := &API{runner: runs, explorer: exploration.New(nil, nil, nil)}
+	for _, tc := range []struct {
+		enabled bool
+		token   string
+		kind    string
+		status  int
+	}{
+		{false, "active-token", "pinch", http.StatusForbidden},
+		{true, "wrong", "rotate", http.StatusForbidden},
+		{true, "active-token", "unknown", http.StatusBadRequest},
+		{true, "active-token", "rotate", http.StatusConflict},
+	} {
+		runs.state.AdvancedGesturesAllowed = tc.enabled
+		body, _ := json.Marshal(map[string]string{"token": tc.token, "kind": tc.kind, "activity": "com.example.app/.Main"})
+		response := httptest.NewRecorder()
+		api.runMonkeyGesture(response, httptest.NewRequest(http.MethodPost, "/v1/monkey/gesture", strings.NewReader(string(body))))
+		if response.Code != tc.status {
+			t.Fatalf("enabled=%t kind=%s status=%d: %s", tc.enabled, tc.kind, response.Code, response.Body.String())
+		}
+	}
+}
+
+type pickerTestRunner struct {
+	fakeRunner
+	config runner.RunConfig
+}
+
+func (p *pickerTestRunner) AuthorizePicker(token string) (runner.RunConfig, context.Context, bool) {
+	return p.config, context.Background(), token == "active"
+}
+
+func TestMonkeyPickerRequiresSessionFixtureAndObservedPhase(t *testing.T) {
+	runs := &pickerTestRunner{}
+	api := &API{runner: runs, explorer: exploration.New(nil, nil, nil)}
+	for _, tc := range []struct {
+		sha, body string
+		want      int
+	}{
+		{"", `{"activity":"system/.Picker","token":"active"}`, 403},
+		{strings.Repeat("a", 64), `{"activity":"system/.Picker","token":"other"}`, 403},
+		{strings.Repeat("a", 64), `{"activity":"system/.Picker","token":"active","phase":"select"}`, 409},
+		{strings.Repeat("a", 64), `{"activity":"system/.Picker","token":"active","sha":"other"}`, 400},
+	} {
+		runs.config = runner.RunConfig{Package: "com.example.app", RequestID: "picker-test", PickerFixtureSHA256: tc.sha}
+		rec := httptest.NewRecorder()
+		api.runMonkeyPicker(rec, httptest.NewRequest(http.MethodPost, "/v1/monkey/picker", strings.NewReader(tc.body)))
+		if rec.Code != tc.want {
+			t.Fatalf("body=%s status=%d: %s", tc.body, rec.Code, rec.Body.String())
+		}
+	}
 }

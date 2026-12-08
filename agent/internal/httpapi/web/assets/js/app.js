@@ -239,7 +239,7 @@
   const refreshRunner = async (silent = false) => {
     const state = await api('/v1/monkey/runs/current?engine=runner', {uiSilent: silent});
     R.setPill('#runner-state-pill', state);
-    R.renderData('#runner-output', state, ['running', 'steps', 'stopReason', 'error', 'discoveredStates', 'recoveries']);
+    R.renderData('#runner-output', state, ['running', 'events', 'exploration.states', 'exploration.edges', 'exploration.taps', 'exploration.scrolls', 'stopReason', 'error']);
     model.runnerState = state;
     return state;
   };
@@ -470,8 +470,12 @@
     'startup-measure': async () => {
       /** @type {StartupReport} */
       const report = await api('/v1/performance/startup', jsonBody({package: packageName(), mode: q('#startup-mode').value, runs: numberValue('#startup-runs'), cooldownMillis: numberValue('#startup-cooldown'), baselineP95Millis: numberValue('#startup-baseline'), maxRegressionPercent: numberValue('#startup-regression')}));
-      R.renderData('#startup-output', report, ['mode', 'verdict', 'reason', 'statistics', 'path']);
+      R.renderData('#startup-output', report, ['mode', 'verdict', 'reason', 'statistics.count', 'statistics.p50Millis', 'statistics.p95Millis', 'statistics.averageMillis', 'path']);
       toast(report.verdict === 'failed' ? '启动性能超过基线' : '启动性能测量完成', report.verdict === 'failed' ? 'error' : 'success');
+    },
+    wake: async () => {
+      await api('/wakeupScreen');
+      toast('已唤醒设备屏幕');
     },
     'artifacts-refresh': async () => {
       const params = new URLSearchParams({limit: q('#artifact-limit').value});

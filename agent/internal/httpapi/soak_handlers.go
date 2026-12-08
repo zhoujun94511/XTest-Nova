@@ -19,7 +19,7 @@ func (a *API) registerSoakRoutes(m *http.ServeMux) {
 func (a *API) soakSample() any {
 	var memory runtime.MemStats
 	runtime.ReadMemStats(&memory)
-	return map[string]any{"goroutines": runtime.NumGoroutine(), "heapAllocBytes": memory.HeapAlloc, "heapObjects": memory.HeapObjects, "systemBytes": memory.Sys, "gcCycles": memory.NumGC, "runner": a.runner != nil && a.runner.State().Running, "monitorReady": a.monitor != nil && a.monitor.Ready()}
+	return map[string]any{"goroutines": runtime.NumGoroutine(), "heapAllocBytes": memory.HeapAlloc, "heapObjects": memory.HeapObjects, "systemBytes": memory.Sys, "gcCycles": memory.NumGC, "runner": a.runnerActivity().Running, "monitorReady": a.monitor != nil && a.monitor.Ready()}
 }
 func (a *API) soakState(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, a.soak.State())
@@ -28,6 +28,13 @@ func (a *API) startSoak(w http.ResponseWriter, r *http.Request) {
 	var config diagnosticsoak.Config
 	if err := json.NewDecoder(r.Body).Decode(&config); err != nil {
 		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	a.executionMu.Lock()
+	shuttingDown := a.shuttingDown
+	a.executionMu.Unlock()
+	if shuttingDown {
+		fail(w, http.StatusServiceUnavailable, errors.New("agent is shutting down"))
 		return
 	}
 	state, err := a.soak.Start(config)

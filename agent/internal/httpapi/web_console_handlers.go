@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"embed"
 	"errors"
 	"fmt"
@@ -16,7 +17,25 @@ import (
 )
 
 //go:embed web
-var consoleFiles embed.FS
+var embeddedConsole embed.FS
+
+type consoleAssetFS struct{ embed.FS }
+
+var consoleFiles = consoleAssetFS{embeddedConsole}
+
+func (f consoleAssetFS) ReadFile(name string) ([]byte, error) {
+	data, err := f.FS.ReadFile(name)
+	// The release overlay packs large text assets. Source builds embed plain text.
+	if err != nil || !bytes.HasPrefix(data, []byte{0x1f, 0x8b}) {
+		return data, err
+	}
+	r, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}
 
 func setConsoleResponseHeaders(w http.ResponseWriter) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -48,6 +67,8 @@ func (a *API) webFavicon(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	_, _ = w.Write(data)
 }
+var jsonRPCProxyClient = &http.Client{Timeout: 45 * time.Second}
+
 func (a *API) jsonRPCProxy(w http.ResponseWriter, r *http.Request) {
 	if !a.legacyUiAutomator {
 		http.NotFound(w, r)
@@ -71,8 +92,7 @@ func (a *API) jsonRPCProxy(w http.ResponseWriter, r *http.Request) {
 		request.Header.Set("Content-Type", contentType)
 	}
 	a.automation.ResetCommandTimeout()
-	client := http.Client{Timeout: 45 * time.Second}
-	response, err := client.Do(request)
+	response, err := jsonRPCProxyClient.Do(request)
 	if err != nil {
 		fail(w, http.StatusBadGateway, err)
 		return

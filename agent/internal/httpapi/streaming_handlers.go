@@ -82,7 +82,10 @@ func (a *API) minicapFallback(w http.ResponseWriter, r *http.Request) {
 		_ = connection.Close(websocket.StatusInternalError, "display rotation unavailable")
 		return
 	}
-	if err = connection.Write(ctx, websocket.MessageText, []byte(fmt.Sprintf("rotation %d", rotation))); err != nil {
+	writeCtx, done := context.WithTimeout(ctx, 10*time.Second)
+	err = connection.Write(writeCtx, websocket.MessageText, []byte(fmt.Sprintf("rotation %d", rotation)))
+	done()
+	if err != nil {
 		return
 	}
 	ticker := time.NewTicker(time.Second)
@@ -119,16 +122,26 @@ func cancelOnWebSocketRead(ctx context.Context, connection *websocket.Conn, canc
 
 func (a *API) startScreenRecord(w http.ResponseWriter, r *http.Request) {
 	a.executionMu.Lock()
-	defer a.executionMu.Unlock()
-	if a.shuttingDown {
+	shuttingDown := a.shuttingDown
+	a.executionMu.Unlock()
+	if shuttingDown {
 		fail(w, http.StatusServiceUnavailable, errors.New("agent is shutting down"))
 		return
 	}
 	packageName := strings.TrimSpace(r.URL.Query().Get("package"))
 	if packageName == "" {
-		if foreground, err := a.device.ForegroundPackage(r.Context()); err == nil {
+		fgCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		foreground, err := a.device.ForegroundPackage(fgCtx)
+		cancel()
+		if err == nil {
 			packageName = foreground
 		}
+	}
+	a.executionMu.Lock()
+	defer a.executionMu.Unlock()
+	if a.shuttingDown {
+		fail(w, http.StatusServiceUnavailable, errors.New("agent is shutting down"))
+		return
 	}
 	if err := a.recorder.StartForPackage(packageName); err != nil {
 		fail(w, 400, err)

@@ -8,13 +8,13 @@ import (
 	"time"
 )
 
-type relaunchWindow struct {
+type RelaunchWindow struct {
 	Start  time.Time
 	End    time.Time
 	Reason string
 }
 
-func parseRelaunchWindows(path string) ([]relaunchWindow, error) {
+func parseRelaunchWindows(path string) ([]RelaunchWindow, error) {
 	if path == "" {
 		return nil, nil
 	}
@@ -23,8 +23,8 @@ func parseRelaunchWindows(path string) ([]relaunchWindow, error) {
 		return nil, err
 	}
 	defer func() { _ = file.Close() }()
-	var windows []relaunchWindow
-	var pending *relaunchWindow
+	var windows []RelaunchWindow
+	var pending *RelaunchWindow
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for scanner.Scan() {
@@ -35,7 +35,7 @@ func parseRelaunchWindows(path string) ([]relaunchWindow, error) {
 		when := time.UnixMilli(event.Time).UTC()
 		switch event.State {
 		case "relaunch_requested":
-			pending = &relaunchWindow{Start: when, End: when.Add(10 * time.Second), Reason: event.Reason}
+			pending = &RelaunchWindow{Start: when, End: when.Add(10 * time.Second), Reason: event.Reason}
 		case "relaunch_completed":
 			if pending == nil {
 				continue
@@ -51,7 +51,7 @@ func parseRelaunchWindows(path string) ([]relaunchWindow, error) {
 	return windows, scanner.Err()
 }
 
-func applyRelaunchExitCorrelation(result *diagnosticResult, windows []relaunchWindow) {
+func applyRelaunchExitCorrelation(result *diagnosticResult, windows []RelaunchWindow) {
 	if result == nil || len(result.ExitRecords) == 0 || len(windows) == 0 {
 		return
 	}
@@ -69,7 +69,7 @@ func applyRelaunchExitCorrelation(result *diagnosticResult, windows []relaunchWi
 	result.AbnormalExits = abnormal
 }
 
-func matchesToolRelaunch(record *processExitRecord, windows []relaunchWindow) bool {
+func matchesToolRelaunch(record *processExitRecord, windows []RelaunchWindow) bool {
 	if record == nil || record.parsedTime.IsZero() {
 		return false
 	}

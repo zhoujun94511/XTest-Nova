@@ -25,6 +25,9 @@ final class MonkeyDraft {
     final Set<String> targetActivities = new LinkedHashSet<>();
     final Set<String> blockedControls = new LinkedHashSet<>();
     String targetCases = "";
+    String handoffActivities = "";
+    boolean stopOnScreenOff, advancedGestures;
+    final java.util.LinkedHashMap<String,org.json.JSONObject> blockedRegions=new java.util.LinkedHashMap<>();
 
     MonkeyDraft(String packageName, String appLabel) {
         this.packageName = packageName;
@@ -47,7 +50,8 @@ final class MonkeyDraft {
     }
 
     String blockedControlSummary() {
-        return blockedControls.isEmpty() ? "未设置" : "已添加 " + blockedControls.size() + " 条";
+        int count = blockedControls.size()+blockedRegions.size();
+        return count==0 ? "未设置" : "已添加 "+count+" 条";
     }
 
     String engineSummary() {

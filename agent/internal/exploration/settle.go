@@ -11,19 +11,89 @@ const (
 	initialAsyncSettleDuration           = 8 * time.Second
 )
 
+// The deadline belongs to a continuous loading episode. Animation or window
+// token changes in the same Activity do not open a new wait budget.
+type LoadingWaitEvent struct {
+	Activity  string    `json:"activity"`
+	StartedAt time.Time `json:"startedAt"`
+	EndedAt   time.Time `json:"endedAt,omitzero"`
+	Outcome   string    `json:"outcome"`
+}
+
+func (m *Manager) observeLoadingFocus(loop *runLoop, target, foreground, activity string, now time.Time) {
+	if loop.loadingActivity == "" {
+		return
+	}
+	if foreground != "" && foreground != target {
+		m.endLoadingWait(loop, "external", now)
+	} else if foreground == target && activity != "" && activity != loop.loadingActivity {
+		m.endLoadingWait(loop, "activity_changed", now)
+	}
+}
+
+func (m *Manager) loadingWaitRemaining(loop *runLoop, activity string, a Analysis, now time.Time) time.Duration {
+	if activity == "" {
+		return 0
+	}
+	loading := a.visibleProgressBar
+	if loading {
+		for _, action := range a.Actions {
+			if action.Type != "back" && !isVisibleBackControl(action) && action.Policy != "visible_leaf_probe" {
+				loading = false
+				break
+			}
+		}
+	}
+	if !loading {
+		m.endLoadingWait(loop, "ready", now)
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if loop.loadingActivity == "" {
+		loop.exhaustedSemantic, loop.exhaustedSince = "", time.Time{}
+		loop.loadingActivity = activity
+		m.state.LoadingWaits = append(m.state.LoadingWaits, LoadingWaitEvent{Activity: activity, StartedAt: now, Outcome: "waiting"})
+	}
+	e := &m.state.LoadingWaits[len(m.state.LoadingWaits)-1]
+	if e.Outcome != "waiting" {
+		return 0
+	}
+	if remaining := e.StartedAt.Add(initialAsyncSettleDuration).Sub(now); remaining > 0 {
+		return remaining
+	}
+	e.Outcome, e.EndedAt = "timeout", now
+	return 0
+}
+
+func (m *Manager) endLoadingWait(loop *runLoop, outcome string, now time.Time) {
+	if loop.loadingActivity == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	loop.loadingActivity = ""
+	e := &m.state.LoadingWaits[len(m.state.LoadingWaits)-1]
+	if e.Outcome == "waiting" {
+		e.Outcome, e.EndedAt = outcome, now
+	}
+}
+
 // armStartupHold starts another startup wait after a cold relaunch. The first
 // eight seconds belong to the original session and do not cover the splash that
 // comes back from force-stop.
 func armStartupHold(loop *runLoop, now time.Time) {
+	loop.resetStuckWindow()
 	loop.initialSettleUntil = now.Add(initialAsyncSettleDuration)
 	loop.startupGeneration = pageGeneration{}
 	loop.startupReleased = false
 	loop.emptyCaptures = 0
-	loop.exhaustedFingerprint = ""
+	loop.exhaustedSemantic = ""
 	loop.exhaustedCaptures = 0
-	loop.escapeActivity = ""
-	loop.escapeAttempts = 0
-	loop.restartedActivity = ""
+	loop.resetEscape()
+	loop.revisitedEntry = nil
+	loop.familyEntry = nil
+	loop.visibleExitEntry = nil
 }
 
 func isAsyncStartupActivity(activity string) bool {
@@ -31,7 +101,7 @@ func isAsyncStartupActivity(activity string) bool {
 	if strings.Contains(name, "launcher") {
 		return false
 	}
-	return strings.Contains(name, "splash") || strings.Contains(name, "startup") || strings.Contains(name, "launch") || strings.Contains(name, "loading") || strings.Contains(name, "routing")
+	return containsFragment(name, "splash", "startup", "launch", "loading", "routing")
 }
 
 // pageGeneration is the activity and the focused window token.

@@ -168,6 +168,12 @@ func (a *API) rawFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = file.Close() }()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	ext := strings.ToLower(filepath.Ext(info.Name()))
+	if r.URL.Query().Get("download") == "1" || ext == ".html" || ext == ".htm" || ext == ".svg" || ext == ".xhtml" || ext == ".xml" {
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", info.Name()))
+	}
 	http.ServeContent(w, r, info.Name(), info.ModTime(), file)
 }
 func (a *API) uploadFile(w http.ResponseWriter, r *http.Request) {
@@ -248,6 +254,12 @@ func (a *API) uiautomator(w http.ResponseWriter, r *http.Request) {
 	case "GET":
 		writeJSON(w, 200, map[string]any{"running": a.automation.Running()})
 	case "POST":
+		a.executionMu.Lock()
+		defer a.executionMu.Unlock()
+		if a.shuttingDown {
+			fail(w, http.StatusServiceUnavailable, errors.New("agent is shutting down"))
+			return
+		}
 		if err := a.automation.Start(); err != nil {
 			fail(w, 500, err)
 			return
@@ -267,6 +279,12 @@ func (a *API) uiautomator(w http.ResponseWriter, r *http.Request) {
 func (a *API) uiautomatorJSON(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case "POST", "PUT":
+		a.executionMu.Lock()
+		defer a.executionMu.Unlock()
+		if a.shuttingDown {
+			fail(w, http.StatusServiceUnavailable, errors.New("agent is shutting down"))
+			return
+		}
 		if err := a.automation.Start(); err != nil {
 			fail(w, 500, err)
 			return

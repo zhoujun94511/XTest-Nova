@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/exploration"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/recordreplay"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 func decodeRecordReplayJSON(w http.ResponseWriter, r *http.Request, value any) bool {
@@ -38,6 +38,8 @@ func (a *API) registerRecordReplayRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /v1/recordings", a.startRecording)
 	m.HandleFunc("GET /v1/recordings", a.recordingCases)
 	m.HandleFunc("GET /v1/recordings/cases/{id}", a.savedRecordingCase)
+	m.HandleFunc("POST /v1/recordings/cases/{id}/revise", a.reviseSavedStep)
+	m.HandleFunc("GET /v1/recordings/cases/{id}/result", a.savedReplayResult)
 	m.HandleFunc("DELETE /v1/recordings/cases/{id}", a.deleteSavedRecordingCase)
 	m.HandleFunc("GET /v1/recordings/drafts", a.recordingDrafts)
 	m.HandleFunc("POST /v1/recordings/drafts/{id}/finalize", a.finalizeRecordingDraft)
@@ -69,18 +71,17 @@ type hierarchyNode struct {
 	Children        []hierarchyNode `xml:"node"`
 }
 
-var hierarchyBoundsPattern = regexp.MustCompile(`^\[(\d+),(\d+)]\[(\d+),(\d+)]$`)
-var sensitiveFocusedFieldTerms = []string{
-	"password", "passwd", "passcode", "pin", "otp", "verification code", "security code", "cvv", "card number", "bank account", "payment", "secret", "token",
-	"密码", "口令", "验证码", "校验码", "动态码", "支付", "银行卡", "卡号", "账户", "账号",
-}
+var sensitiveFocusedFieldExtraTerms = []string{"passcode", "secret", "token"}
 
 func sensitiveFocusedField(node hierarchyNode) bool {
 	if node.Password {
 		return true
 	}
 	candidate := strings.ToLower(strings.Join([]string{node.ResourceID, node.Description, node.InputType, node.LegacyInputType}, " "))
-	for _, term := range sensitiveFocusedFieldTerms {
+	if exploration.IsSensitiveInputText(candidate) {
+		return true
+	}
+	for _, term := range sensitiveFocusedFieldExtraTerms {
 		if strings.Contains(candidate, term) {
 			return true
 		}
@@ -99,15 +100,11 @@ func focusedText(xmlDocument string, width, height int) (string, recordreplay.Po
 			if sensitiveFocusedField(node) {
 				return "", recordreplay.Point{}, false, errors.New("password fields cannot be recorded")
 			}
-			match := hierarchyBoundsPattern.FindStringSubmatch(node.Bounds)
-			if len(match) != 5 || width < 1 || height < 1 {
+			l, t, r, b, ok := sessionpolicy.ParseBounds(node.Bounds)
+			if !ok || width < 1 || height < 1 {
 				return "", recordreplay.Point{}, false, errors.New("focused input bounds unavailable")
 			}
-			values := make([]int, 4)
-			for index := range values {
-				values[index], _ = strconv.Atoi(match[index+1])
-			}
-			point := recordreplay.Point{X: float64(values[0]+values[2]) / 2 / float64(width), Y: float64(values[1]+values[3]) / 2 / float64(height)}
+			point := recordreplay.Point{X: float64(l+r) / 2 / float64(width), Y: float64(t+b) / 2 / float64(height)}
 			return node.Text, point, true, nil
 		}
 		for _, child := range node.Children {
@@ -180,6 +177,39 @@ func (a *API) savedRecordingCase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, value)
+}
+
+func (a *API) reviseSavedStep(w http.ResponseWriter, r *http.Request) {
+	if !a.requireRecordReplay(w) {
+		return
+	}
+	var change struct {
+		Fingerprint  string
+		Index        int
+		InsertBefore bool
+		Action       recordreplay.Action
+	}
+	if !decodeRecordReplayJSON(w, r, &change) {
+		return
+	}
+	value, err := a.recordReplay.ReviseStep(r.PathValue("id"), change.Fingerprint, change.Index, change.Action, change.InsertBefore)
+	if err != nil {
+		fail(w, http.StatusConflict, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, value)
+}
+
+func (a *API) savedReplayResult(w http.ResponseWriter, r *http.Request) {
+	if !a.requireRecordReplay(w) {
+		return
+	}
+	result, err := a.recordReplay.LatestCaseResult(r.PathValue("id"))
+	if err != nil {
+		fail(w, http.StatusNotFound, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"result": result})
 }
 
 func (a *API) deleteSavedRecordingCase(w http.ResponseWriter, r *http.Request) {
@@ -383,6 +413,15 @@ func (a *API) startReplay(w http.ResponseWriter, r *http.Request) {
 	var config recordreplay.ReplayConfig
 	if !decodeRecordReplayJSON(w, r, &config) {
 		return
+	}
+	// Standalone replay uses the same device input channel as exploration. Add
+	// the automatic page guard whenever the explorer is available so a recorded
+	// coordinate or key event cannot bypass account-removal protection.
+	if a.explorer != nil {
+		policy := exploration.Config{Package: config.Case.Package}
+		config.CheckInput = func(ctx context.Context, paths [][4]int, focus bool) error {
+			return a.explorer.CheckHostedInput(ctx, policy, paths, focus)
+		}
 	}
 	a.startExclusiveInput(w, func() (any, error) {
 		return a.recordReplay.StartReplay(r.Context(), config)

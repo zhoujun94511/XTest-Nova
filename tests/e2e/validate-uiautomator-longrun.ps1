@@ -11,6 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 . (Join-Path $PSScriptRoot 'lib\device-validation-safety.ps1')
+. (Join-Path $PSScriptRoot 'lib\exploration-start.ps1')
 $agentPackage = 'com.openatx.xtest.nova.uiautomator'
 $testPackage = 'com.openatx.xtest.nova.uiautomator.test'
 $ownedDeployment = $false
@@ -87,7 +88,8 @@ function Start-Exploration([string]$BaseUrl, [int]$Sequence) {
             onboardingPolicy = 'advance'; maxAttempts = 3
         }
     }
-    return Invoke-RestMethod -Uri "$BaseUrl/v1/exploration/sessions" -Method Post -ContentType 'application/json' -Body ($config | ConvertTo-Json -Depth 5) -TimeoutSec 20
+    $created = Invoke-RestMethod -Uri "$BaseUrl/v1/exploration/sessions" -Method Post -ContentType 'application/json' -Body ($config | ConvertTo-Json -Depth 5) -TimeoutSec 20
+    return Wait-XTestExplorationStart $BaseUrl $created $requestId $Package
 }
 
 $latencies = [System.Collections.Generic.List[double]]::new()
@@ -96,6 +98,7 @@ $pssSamples = [System.Collections.Generic.List[object]]::new()
 $stopReasons = [System.Collections.Generic.List[string]]::new()
 $failures = [System.Collections.Generic.List[string]]::new()
 $sessionCount = 0
+$verifiedStarts = [Collections.Generic.List[object]]::new()
 $totalSteps = 0
 $originalForeground = ''
 $report = $null
@@ -105,7 +108,7 @@ try {
     if ($Package -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$') { throw 'invalid target package' }
     if ((& adb -s $Serial get-state 2>$null | Out-String).Trim() -ne 'device') { throw 'device is not online' }
     if (-not (Test-Installed $Package)) { throw "target package is not installed: $Package" }
-    if (Test-Installed $agentPackage -or Test-Installed $testPackage) { throw 'UiAutomator test packages already exist; refusing to replace unowned packages' }
+    if ((Test-Installed $agentPackage) -or (Test-Installed $testPackage)) { throw 'UiAutomator test packages already exist; refusing to replace unowned packages' }
     $existingAgent = (& adb -s $Serial shell pidof xtest-nova-agent 2>$null | Out-String).Trim()
     if ($existingAgent) { throw 'Agent is already running; refusing to replace an unowned process' }
     Assert-ValidationRemotePathsAbsent $Serial @('/data/local/tmp/xtest-nova-agent','/data/local/tmp/xtest-nova-agent.pid','/data/local/tmp/xtest-nova-agent.log','/data/local/tmp/xtest-nova-agent.staged')
@@ -121,18 +124,22 @@ try {
     if ($health.status -ne 'ok') { throw 'Agent health check failed' }
 
     $sessionCount++
-    Start-Exploration $baseUrl $sessionCount | Out-Null
+    $start = Start-Exploration $baseUrl $sessionCount
+    $verifiedStarts.Add($start)
+    $startedAt = ([DateTimeOffset]$start.startedAt).UtcDateTime
     $deadline = $startedAt.AddMinutes($DurationMinutes)
     $nextProgress = [DateTime]::UtcNow.AddMinutes(1)
     while ([DateTime]::UtcNow -lt $deadline) {
+        $state = Invoke-RestMethod -Uri "$baseUrl/v1/exploration/sessions/current" -TimeoutSec 10
+        Assert-XTestExplorationIdentity $state $start.requestId $Package $start.sessionId
+        if (-not $state.running) {
+            $totalSteps += [int]$state.steps
+            if ($state.stopReason) { $stopReasons.Add([string]$state.stopReason) }
+            $sessionCount++
+            $start = Start-Exploration $baseUrl $sessionCount
+            $verifiedStarts.Add($start)
+        }
         try {
-            $state = Invoke-RestMethod -Uri "$baseUrl/v1/exploration/sessions/current" -TimeoutSec 10
-            if (-not $state.running) {
-                $totalSteps += [int]$state.steps
-                if ($state.stopReason) { $stopReasons.Add([string]$state.stopReason) }
-                $sessionCount++
-                Start-Exploration $baseUrl $sessionCount | Out-Null
-            }
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
             $hierarchy = Invoke-RestMethod -Uri "$baseUrl/dump/hierarchy" -TimeoutSec 15
             $watch.Stop()
@@ -154,6 +161,7 @@ try {
     }
 
     $finalState = Invoke-RestMethod -Uri "$baseUrl/v1/exploration/sessions/current" -TimeoutSec 10
+    Assert-XTestExplorationIdentity $finalState $start.requestId $Package $start.sessionId
     $runtimeDiagnostics = Invoke-RestMethod -Uri "$baseUrl/v1/diagnostics/runtime" -TimeoutSec 10
     $totalSteps += [int]$finalState.steps
     $pssValues = @($pssSamples | ForEach-Object { [int64]$_.pssKb })
@@ -165,7 +173,7 @@ try {
         runId = $runId; serial = $Serial; package = $Package
         startedAt = $startedAt.ToString('o'); endedAt = [DateTime]::UtcNow.ToString('o')
         requestedDurationMinutes = $DurationMinutes; sampleIntervalSeconds = $SampleIntervalSeconds; warmupMinutes = $WarmupMinutes
-        sessions = $sessionCount; totalSteps = $totalSteps; samples = $latencies.Count; failures = @($failures)
+        sessions = $sessionCount; verifiedStarts = $verifiedStarts.ToArray(); totalSteps = $totalSteps; samples = $latencies.Count; failures = @($failures)
         latencyScope = 'Agent hierarchy requests sampled concurrently with exploration; not standalone hot-path qualification latency'
         latencyMs = [ordered]@{ p50 = Get-Percentile $latencies 0.50; p95 = Get-Percentile $latencies 0.95; p99 = Get-Percentile $latencies 0.99; max = if ($latencies.Count) { [Math]::Round(($latencies | Measure-Object -Maximum).Maximum, 2) } else { $null } }
         nodes = [ordered]@{ min = if ($nodeCounts.Count) { ($nodeCounts | Measure-Object -Minimum).Minimum } else { $null }; max = if ($nodeCounts.Count) { ($nodeCounts | Measure-Object -Maximum).Maximum } else { $null } }

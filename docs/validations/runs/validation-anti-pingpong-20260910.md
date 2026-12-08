@@ -42,7 +42,7 @@
 - 日志中的 Activity 与页面节点一致，没有再次出现 Splash/Main 混合场景；
 - 本次自然路径未达到三次重复阈值，因此 `cycleDetections=0`，符合避免误报的设计。
 
-完整 Runner 证据保存在 [`tests/reports/pingpong-fix-20260910/runner-final`](../../../tests/reports/pingpong-fix-20260910/runner-final)。
+当时的 Runner 原始输出目录为 `tests/reports/pingpong-fix-20260910/runner-final`，由验证机本地保存。循环识别和熔断判据见[反 Ping-Pong 设计](../../guides/anti-pingpong-design.md)。
 
 ## 自动化结果
 

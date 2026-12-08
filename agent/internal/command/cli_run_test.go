@@ -174,6 +174,28 @@ func TestMonkeyEngineSelectsRunnerOrExploration(t *testing.T) {
 	}
 }
 
+func TestPickerDigestThroughBothCLIEntrypoints(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	for _, command := range []string{"monkey", "explore"} {
+		args := []string{command, "start", "--package", "com.example.app", "--picker-fixture-sha256", sha}
+		c, err := Parse(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		build := monkeyStartBody
+		if command == "explore" {
+			build = exploreStartBody
+		}
+		if build(c)["pickerFixtureSha256"] != sha {
+			t.Fatalf("%s dropped the fixture", command)
+		}
+		args[len(args)-1] = strings.ToUpper(sha)
+		if _, err := Parse(args); err == nil {
+			t.Fatalf("%s accepted noncanonical digest", command)
+		}
+	}
+}
+
 func TestTraversalStartFlagsMatchOverlayDefaults(t *testing.T) {
 	invocation, err := Parse([]string{
 		"monkey", "start", "--package", "com.example.app", "--duration", "30",
@@ -205,6 +227,30 @@ func TestTraversalStartFlagsMatchOverlayDefaults(t *testing.T) {
 	}
 	if disabled.LowBatteryExit || disabled.RenderFallbackMode != "off" || disabled.ThrottleMillis != 500 {
 		t.Fatalf("explore flags = %#v", disabled)
+	}
+}
+
+func TestRequireFullDurationStartFlag(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		body    func(Invocation) map[string]any
+	}{{"explore", exploreStartBody}, {"monkey", monkeyStartBody}} {
+		args := []string{tc.command, "start", "--package", "com.example.app", "--duration", "1800"}
+		ordinary, err := Parse(args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := tc.body(ordinary)["requireFullDuration"]; ok {
+			t.Fatalf("%s changed the default duration policy", tc.command)
+		}
+		timed, err := Parse(append(args, "--require-full-duration"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := tc.body(timed)
+		if body["requireFullDuration"] != true || body["durationSeconds"] != 1800 {
+			t.Fatalf("%s timed start body = %#v", tc.command, body)
+		}
 	}
 }
 

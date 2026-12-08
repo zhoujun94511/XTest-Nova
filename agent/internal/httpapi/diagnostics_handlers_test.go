@@ -30,6 +30,11 @@ func TestComponentDiagnosticsIncludesAuxiliaryStatus(t *testing.T) {
 	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"schemaVersion":"xtest-nova-components/v1"`) || !strings.Contains(response.Body.String(), `"name":"companion"`) || !strings.Contains(response.Body.String(), `"state":"degraded"`) {
 		t.Fatalf("unexpected response %d: %s", response.Code, response.Body.String())
 	}
+	response = httptest.NewRecorder()
+	a.Primary().ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"degraded"`) || !strings.Contains(response.Body.String(), `"companion":false`) {
+		t.Fatalf("companion listener failure missing from health: %s", response.Body.String())
+	}
 }
 
 func TestHealthRemainsLiveWhenAuxiliaryMonitorIsDegraded(t *testing.T) {

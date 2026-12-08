@@ -12,27 +12,43 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/exploration"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/recordreplay"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/runner"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 type monkeyTargetPlan struct {
+	policy      exploration.Config
 	token       string
 	requestID   string
 	fingerprint string
 	cases       map[string]recordreplay.Case
+	progress    map[string]int
 	used        map[string]bool
 }
 
+const targetReplayTimeout = 5 * time.Minute
+
 func targetCaseKey(activity, task, caseName string) string {
+	if pkg, class, ok := strings.Cut(activity, "/"); ok {
+		if strings.HasPrefix(class, ".") {
+			class = pkg + class
+		}
+		activity = class
+	}
 	return activity + "\x00" + task + "\x00" + caseName
 }
 
 func monkeyTargetFingerprint(config runner.RunConfig) string {
 	encoded, _ := json.Marshal(struct {
-		Package string              `json:"package"`
-		Cases   []runner.TargetCase `json:"cases"`
-	}{Package: config.Package, Cases: config.TargetCases})
+		Package         string                        `json:"package"`
+		Cases           []runner.TargetCase           `json:"cases"`
+		Flags           []string                      `json:"controlBlacklist,omitempty"`
+		Regions         []sessionpolicy.ControlRegion `json:"blockedRegions,omitempty"`
+		StopOnScreenOff bool                          `json:"stopOnScreenOff,omitempty"`
+	}{Package: config.Package, Cases: config.TargetCases, Flags: config.ControlBlacklist, Regions: config.BlockedRegions, StopOnScreenOff: config.StopOnScreenOff})
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }
@@ -75,7 +91,7 @@ func (a *API) prepareMonkeyTargetPlan(config *runner.RunConfig) (*monkeyTargetPl
 		config.RequestID = "monkey-target-" + token
 	}
 	config.TargetToken = token
-	plan := &monkeyTargetPlan{token: token, requestID: config.RequestID, fingerprint: fingerprint, cases: map[string]recordreplay.Case{}, used: map[string]bool{}}
+	plan := &monkeyTargetPlan{policy: exploration.Config{Package: config.Package, ControlBlacklist: config.ControlBlacklist, BlockedRegions: config.BlockedRegions, StopOnScreenOff: config.StopOnScreenOff}, token: token, requestID: config.RequestID, fingerprint: fingerprint, cases: map[string]recordreplay.Case{}, used: map[string]bool{}}
 	for _, target := range config.TargetCases {
 		var selected string
 		for _, summary := range summaries {
@@ -118,6 +134,7 @@ func (a *API) clearMonkeyTargetPlan() {
 func (a *API) runMonkeyTargetCase(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var request struct {
+		Observed string `json:"observedActivity,omitempty"`
 		Token    string `json:"token"`
 		Activity string `json:"activity"`
 		Task     string `json:"task,omitempty"`
@@ -152,121 +169,145 @@ func (a *API) runMonkeyTargetCase(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, errors.New("target-page case is not active for this Monkey run"))
 		return
 	}
+	observed := request.Observed
+	if observed == "" {
+		observed = request.Activity
+	}
+	start := plan.progress[key]
 	plan.used[key] = true
 	a.monkeyTargetMu.Unlock()
-
-	state, err := a.recordReplay.StartReplay(r.Context(), recordreplay.ReplayConfig{Execute: true, Speed: 1, Case: value})
-	if err != nil {
-		a.monkeyTargetMu.Lock()
-		if a.monkeyTarget == plan {
-			plan.used[key] = false
-		}
-		a.monkeyTargetMu.Unlock()
-	}
+	ctx, cancel := context.WithTimeout(r.Context(), targetReplayTimeout)
+	defer cancel()
+	state, ready, err := a.startGuide(ctx, value, start, request.Activity, observed, "", execution.Identity{}, plan.policy)
 	a.executionMu.Unlock()
+	advanced, completed, err := a.finishGuide(ctx, plan, key, value, state, ready, err)
+	if errors.Is(err, exploration.ErrTargetScreenOff) {
+		writeJSON(w, http.StatusOK, map[string]any{"screenOff": true})
+		return
+	}
 	if err != nil {
 		fail(w, http.StatusConflict, err)
 		return
 	}
-	deadline := time.NewTimer(5 * time.Minute)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer deadline.Stop()
-	defer ticker.Stop()
-	for state.Running || state.Stopping || state.Finalizing {
-		select {
-		case <-r.Context().Done():
-			stopContext, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _ = a.recordReplay.StopReplay(stopContext)
-			cancel()
-			return
-		case <-deadline.C:
-			stopContext, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_, _ = a.recordReplay.StopReplay(stopContext)
-			cancel()
-			fail(w, http.StatusGatewayTimeout, errors.New("target-page case exceeded five minutes"))
-			return
-		case <-ticker.C:
-			state = a.recordReplay.ReplayState()
-		}
-	}
-	if state.StopReason != "completed" {
-		fail(w, http.StatusConflict, fmt.Errorf("target-page case stopped: %s: %s", state.StopReason, state.Error))
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"success": true, "activity": request.Activity, "task": request.Task, "case": request.Case, "completedActions": state.Completed})
+	a.monkeyTargetMu.Lock()
+	completedActions := plan.progress[key]
+	a.monkeyTargetMu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "completed": completed, "advanced": advanced, "completedActions": completedActions})
 }
 
-func (a *API) playPreparedTarget(ctx context.Context, activity, task, caseName string) error {
-	key := targetCaseKey(activity, task, caseName)
+func (a *API) startGuide(ctx context.Context, value recordreplay.Case, start int, configured, observed, doc string, owner execution.Identity, policy exploration.Config) (recordreplay.ReplayState, bool, error) {
+	end, ready := a.recordReplay.GuidedRange(ctx, value, start, configured, observed, doc)
+	if !ready {
+		return recordreplay.ReplayState{}, false, nil
+	}
+	if owner.SessionID != "" {
+		exploration.RecordHostedReplayInput(ctx, observed)
+	}
+	config := recordreplay.ReplayConfig{Execute: true, Speed: 1, Case: value, ResumeFrom: start, EndBefore: end, StrictTarget: true, HostOwner: owner}
+	// Every hosted replay must pass through the same automatic safety policy as
+	// ordinary exploration. Explicit user guards add restrictions, but they do
+	// not opt a signed target case out of account-removal and irreversible-page
+	// protection.
+	if a.explorer == nil {
+		if policy.StopOnScreenOff || len(policy.ControlBlacklist)+len(policy.BlockedRegions) > 0 {
+			return recordreplay.ReplayState{}, true, errors.New("host input policy unavailable")
+		}
+	} else {
+		if policy.StopOnScreenOff {
+			config.ScreenOff = a.explorer.ScreenOff
+		}
+		policy.Package = value.Package
+		config.CheckInput = func(ctx context.Context, paths [][4]int, focus bool) error {
+			return a.explorer.CheckHostedInput(ctx, policy, paths, focus)
+		}
+	}
+	state, err := a.recordReplay.StartReplay(ctx, config)
+	return state, true, err
+}
+
+func (a *API) finishGuide(ctx context.Context, plan *monkeyTargetPlan, key string, value recordreplay.Case, state recordreplay.ReplayState, ready bool, startErr error) (bool, bool, error) {
+	if !ready || startErr != nil {
+		a.releaseTargetCase(plan, key)
+		return false, false, startErr
+	}
+	state, err := a.waitTargetReplay(ctx, state)
+	a.monkeyTargetMu.Lock()
+	defer a.monkeyTargetMu.Unlock()
+	if a.monkeyTarget != plan {
+		return false, false, execution.ErrOwnerMismatch
+	}
+	if err != nil && (state.Running || state.Stopping || errors.Is(err, execution.ErrOwnerMismatch)) {
+		return false, false, err
+	}
+	if plan.progress == nil {
+		plan.progress = map[string]int{}
+	}
+	advanced := state.Completed > plan.progress[key]
+	plan.progress[key] = state.Completed
+	completed := state.StopReason == "completed" && state.Completed == len(value.Actions)
+	// A partially injected gesture or failed assertion cannot be repeated safely.
+	plan.used[key] = completed || state.StopReason == "input_failed" || state.StopReason == "assertion_failed"
+	if err != nil {
+		return advanced, false, err
+	}
+	if state.StopReason == "screen_off" {
+		return advanced, false, exploration.ErrTargetScreenOff
+	}
+	if state.StopReason != "completed" && state.StopReason != "target_not_ready" {
+		return advanced, false, fmt.Errorf("target case stopped: %s: %s", state.StopReason, state.Error)
+	}
+	return advanced, completed, nil
+}
+
+func (a *API) playGuidedTarget(ctx context.Context, observed, document string, target exploration.TargetCase) (bool, bool, error) {
+	key := targetCaseKey(target.Activity, target.Task, target.Case)
 	a.monkeyTargetMu.Lock()
 	plan := a.monkeyTarget
 	if plan == nil || plan.used[key] {
 		a.monkeyTargetMu.Unlock()
-		return nil
+		return false, false, nil
 	}
 	value, ok := plan.cases[key]
 	if !ok {
 		a.monkeyTargetMu.Unlock()
-		return nil
+		return false, false, nil
 	}
+	start := plan.progress[key]
 	plan.used[key] = true
 	a.monkeyTargetMu.Unlock()
-	replayConfig := recordreplay.ReplayConfig{Execute: true, Speed: 1, Case: value}
-	if a.explorer != nil {
-		if owner, ok := a.explorer.ExecutionIdentity(); ok {
-			replayConfig.HostOwner = owner
-		}
-	}
-	state, err := a.recordReplay.StartReplay(ctx, replayConfig)
-	if err != nil {
-		a.releaseTargetCase(plan, key)
-		return err
-	}
-	deadline := time.NewTimer(5 * time.Minute)
+	owner, _ := a.explorer.ExecutionIdentity()
+	bounded, cancel := context.WithTimeout(ctx, targetReplayTimeout)
+	defer cancel()
+	state, ready, err := a.startGuide(bounded, value, start, target.Activity, observed, document, owner, plan.policy)
+	return a.finishGuide(bounded, plan, key, value, state, ready, err)
+}
+
+func (a *API) waitTargetReplay(ctx context.Context, state recordreplay.ReplayState) (recordreplay.ReplayState, error) {
+	identity := state.Identity
 	ticker := time.NewTicker(50 * time.Millisecond)
-	defer deadline.Stop()
 	defer ticker.Stop()
 	for state.Running || state.Stopping || state.Finalizing {
 		select {
 		case <-ctx.Done():
-			if err = a.stopPreparedTarget(plan, key); err != nil {
-				return ctx.Err()
+			stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			stopped, err := a.recordReplay.StopReplayOwned(stopCtx, identity.SessionID, identity.OwnerToken)
+			cancel()
+			if stopped.Identity.SessionID != identity.SessionID {
+				return state, execution.ErrOwnerMismatch
 			}
-			return nil
-		case <-deadline.C:
-			if err = a.stopPreparedTarget(plan, key); err != nil {
-				return errors.New("target-page case exceeded five minutes")
+			if stopped.Running || stopped.Stopping {
+				return stopped, errors.Join(ctx.Err(), exploration.ErrTargetReplayStillActive, err)
 			}
-			return nil
+			return stopped, errors.Join(ctx.Err(), err)
 		case <-ticker.C:
-			state = a.recordReplay.ReplayState()
+			current := a.recordReplay.ReplayState()
+			if current.Identity.SessionID != identity.SessionID {
+				return state, execution.ErrOwnerMismatch
+			}
+			state = current
 		}
 	}
-	if state.StopReason != "completed" {
-		a.releaseTargetCase(plan, key)
-		return fmt.Errorf("target-page case stopped: %s: %s", state.StopReason, state.Error)
-	}
-	return nil
-}
-
-func (a *API) stopPreparedTarget(plan *monkeyTargetPlan, key string) error {
-	stopContext, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	_, _ = a.recordReplay.StopReplay(stopContext)
-	cancel()
-	state := a.recordReplay.ReplayState()
-	for state.Running || state.Stopping {
-		timer := time.NewTimer(50 * time.Millisecond)
-		<-timer.C
-		state = a.recordReplay.ReplayState()
-	}
-	if targetCaseCompleted(state) {
-		return nil
-	}
-	a.releaseTargetCase(plan, key)
-	if state.StopReason == "" {
-		return errors.New("target-page case did not finish")
-	}
-	return fmt.Errorf("target-page case stopped: %s: %s", state.StopReason, state.Error)
+	return state, nil
 }
 
 func targetCaseCompleted(state recordreplay.ReplayState) bool {

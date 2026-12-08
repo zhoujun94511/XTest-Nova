@@ -1,0 +1,38 @@
+{
+  "schemaVersion": "xtest-evaluation/v1",
+  "name": "calorie-business-exploration-30m",
+  "description": "从当前应用状态通过界面探索食物、食谱、运动、识别及个人目标入口，记录首次到达时间。",
+  "config": {
+    "package": "food.calorie.tracker.app",
+    "durationSeconds": 1800,
+    "intervalMillis": 500,
+    "pickerFixtureSha256": "929fd2791305de9e87fac21749ec2356b09eea0be1c16b4aff3d6f2fc78ca184",
+    "seed": 20261130,
+    "execute": true,
+    "enableScroll": true,
+    "enableBacktrack": true,
+    "recoverPopups": true,
+    "activityMode": "none",
+    "renderFallbackMode": "bounded",
+    "lowBatteryExit": true,
+    "minBatteryPercent": 15,
+    "businessActivities": [
+      "food.calorie.tracker.app/com.bc.calorie.feature.FoodSearchActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.FoodSearchDetailActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.FoodSearchEditActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.SavedFoodDetailActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.RecipeDetailActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.FoodCaptureActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.RecognitionResultActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.ExerciseSearchActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.ExerciseDetailActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.MyGoalsActivity",
+      "food.calorie.tracker.app/com.bc.calorie.feature.MyProfileActivity"
+    ],
+    "businessPrerequisites": {
+      "food.calorie.tracker.app/com.bc.calorie.feature.RecognitionResultActivity": "需提供食物图像并取得识别结果",
+      "food.calorie.tracker.app/com.bc.calorie.feature.ExerciseDetailActivity": "需进入运动入口并选择一条运动记录或搜索结果",
+      "food.calorie.tracker.app/com.bc.calorie.feature.SavedFoodDetailActivity": "需有可打开的已保存食物"
+    }
+  }
+}

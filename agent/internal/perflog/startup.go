@@ -15,6 +15,7 @@ import (
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifacts"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/evidence"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 	novasystem "github.com/zhoujun94511/xtest-nova/agent/internal/system"
 )
 
@@ -86,7 +87,7 @@ func (m *Manager) MeasureStartup(ctx context.Context, config StartupConfig) (Sta
 		return StartupReport{}, errors.New("startup-time command transport unavailable")
 	}
 	config.Package, config.Mode = strings.TrimSpace(config.Package), strings.ToLower(strings.TrimSpace(config.Mode))
-	if !packagePattern.MatchString(config.Package) {
+	if !sessionpolicy.ValidPackage(config.Package) {
 		return StartupReport{}, errors.New("invalid Android package name")
 	}
 	if config.Mode == "" {
@@ -105,7 +106,7 @@ func (m *Manager) MeasureStartup(ctx context.Context, config StartupConfig) (Sta
 	identity := execution.NewIdentity("startup", config.Package+":"+started.Format("20060102T150405.000000000Z"), uint64(started.UnixNano()))
 	var err error
 	if m.coordinator != nil {
-		identity, err := m.coordinator.Acquire("startup", config.Package+":"+started.Format("20060102T150405.000000000Z"))
+		identity, err = m.coordinator.Acquire("startup", config.Package+":"+started.Format("20060102T150405.000000000Z"))
 		if err != nil {
 			return StartupReport{}, err
 		}
@@ -232,13 +233,13 @@ func (m *Manager) prepareSessionSample(ctx context.Context, collector Collector,
 	var last error
 	for {
 		sample, err := collector.Performance(ctx, packageName)
+		if ctx.Err() != nil {
+			return novasystem.Performance{}, ctx.Err()
+		}
 		if err == nil {
 			return sample, nil
 		}
 		last = err
-		if ctx.Err() != nil {
-			return novasystem.Performance{}, ctx.Err()
-		}
 		if m.commands == nil || !isMissingProcess(err) || time.Now().After(deadline) {
 			return novasystem.Performance{}, last
 		}

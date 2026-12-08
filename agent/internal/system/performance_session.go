@@ -25,14 +25,17 @@ func newFrameRateState() *frameRateState {
 // session. Compatibility queries and Monitor clients therefore cannot shorten
 // the FPS or network interval written to that session's artifacts.
 type performanceSession struct {
-	service      *Service
-	frames       *frameRateState
-	cpuMu        sync.Mutex
-	cpu          map[string]packageCPUSnapshot
-	networkMu    sync.Mutex
-	networkAt    time.Time
-	network      NetInfo
-	networkError error
+	service             *Service
+	frames              *frameRateState
+	cpuMu               sync.Mutex
+	cpu                 map[string]packageCPUSnapshot
+	networkMu           sync.Mutex
+	networkPackage      string
+	networkAt           time.Time
+	network             NetInfo
+	networkError        error
+	lastNetworkSuccess  time.Time
+	lastNetworkCounters NetInfo
 }
 
 func (s *Service) NewPerformanceSession() PerformanceCollector {
@@ -64,16 +67,20 @@ func (p *performanceSession) networkForPackage(ctx context.Context, packageName 
 	p.networkMu.Lock()
 	defer p.networkMu.Unlock()
 	now := p.service.now()
-	if !p.networkAt.IsZero() && now.Sub(p.networkAt) < 5*time.Second {
+	if !p.networkAt.IsZero() && p.networkPackage == packageName && now.Sub(p.networkAt) < 5*time.Second {
 		return p.network, p.networkError
 	}
 	current, err := p.service.NetworkForPackage(ctx, packageName)
-	if err == nil && !p.networkAt.IsZero() {
-		current = withNetworkRate(p.network, current, now.Sub(p.networkAt))
-		if current.RxBytesPerSecond != nil && current.TxBytesPerSecond != nil {
-			current.RateSampledAt = now.UTC()
+	if err == nil {
+		if !p.lastNetworkSuccess.IsZero() && p.networkPackage == packageName && current.UID == p.lastNetworkCounters.UID && current.Source == p.lastNetworkCounters.Source {
+			current = withNetworkRate(p.lastNetworkCounters, current, now.Sub(p.lastNetworkSuccess))
+			if current.RxBytesPerSecond != nil && current.TxBytesPerSecond != nil {
+				current.RateSampledAt = now.UTC()
+			}
 		}
+		p.lastNetworkCounters, p.lastNetworkSuccess = current, now
 	}
+	p.networkPackage = packageName
 	p.network, p.networkError = current, err
 	p.networkAt = now
 	return p.network, p.networkError

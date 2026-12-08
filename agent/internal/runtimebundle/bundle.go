@@ -2,7 +2,6 @@ package runtimebundle
 
 import (
 	"crypto/sha256"
-	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,12 +11,6 @@ import (
 )
 
 const SchemaVersion = "xtest-nova-runtime-bundle/v1"
-
-// assets contains release-signed runtime components. Validation fixtures and
-// target applications are intentionally excluded.
-//
-//go:embed assets/manifest.json assets/xtest-nova-runner.jar assets/xtest-nova-companion.apk assets/xtest-nova-uiautomator-host.apk assets/xtest-nova-uiautomator-test.apk
-var assets embed.FS
 
 var digestPattern = regexp.MustCompile(`^[A-Fa-f0-9]{64}$`)
 
@@ -42,7 +35,7 @@ type Manifest struct {
 type Embedded struct{}
 
 func (Embedded) Components() ([]Component, error) {
-	data, err := assets.ReadFile("assets/manifest.json")
+	data, err := assets.ReadFile("assets/" + embeddedManifestFile)
 	if err != nil {
 		return nil, err
 	}

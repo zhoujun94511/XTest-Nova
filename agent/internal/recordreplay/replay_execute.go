@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,13 +17,14 @@ import (
 	"github.com/zhoujun94511/xtest-nova/agent/internal/artifacts"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
 	"github.com/zhoujun94511/xtest-nova/agent/internal/scrcpy"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/system"
 )
-
-var sizePattern = regexp.MustCompile(`(?m)(?:Override|Physical) size:\s*(\d+)x(\d+)`)
 
 func (m *Manager) ensureReplayForeground(ctx context.Context, target string) error {
 	deadline := time.Now().Add(12 * time.Second)
 	last := ""
+	cachedWidth, cachedHeight := 0, 0
 	for {
 		foreground, err := m.foreground.ForegroundPackage(ctx)
 		if err != nil {
@@ -40,32 +40,36 @@ func (m *Manager) ensureReplayForeground(ctx context.Context, target string) err
 		if time.Now().After(deadline) {
 			return fmt.Errorf("target package is not foreground: %s", last)
 		}
-		m.tryDismissPermissionDialog(ctx)
-		if err = waitContext(ctx, 350*time.Millisecond); err != nil {
+		cachedWidth, cachedHeight = m.tryDismissPermissionDialog(ctx, cachedWidth, cachedHeight)
+		if err = waitContext(ctx, 500*time.Millisecond); err != nil {
 			return err
 		}
 	}
 }
 
-func (m *Manager) tryDismissPermissionDialog(ctx context.Context) {
+func (m *Manager) tryDismissPermissionDialog(ctx context.Context, cachedWidth, cachedHeight int) (int, int) {
 	if m.hierarchy == nil || m.executor == nil {
-		return
+		return cachedWidth, cachedHeight
 	}
 	observation, cancel := context.WithTimeout(ctx, 750*time.Millisecond)
 	document, err := m.hierarchy.Hierarchy(observation)
 	cancel()
 	if err != nil || document == "" {
-		return
+		return cachedWidth, cachedHeight
 	}
-	width, height, err := m.displaySize(ctx)
-	if err != nil {
-		return
+	width, height := cachedWidth, cachedHeight
+	if width < 1 || height < 1 {
+		width, height, err = m.displaySize(ctx)
+		if err != nil {
+			return 0, 0
+		}
 	}
 	point, ok := permissionAllowPoint(document, width, height)
 	if !ok {
-		return
+		return width, height
 	}
 	_, _ = m.executor.Run(ctx, "input", "tap", strconv.Itoa(pixel(point.X, width)), strconv.Itoa(pixel(point.Y, height)))
+	return width, height
 }
 
 func compatibleDisplay(recordedWidth, recordedHeight, currentWidth, currentHeight int) error {
@@ -84,10 +88,29 @@ func compatibleDisplay(recordedWidth, recordedHeight, currentWidth, currentHeigh
 
 func (m *Manager) runReplay(ctx context.Context, config ReplayConfig, done chan struct{}) {
 	defer close(done)
-	width, height, err := m.displaySize(ctx)
-	if err != nil {
-		m.finishReplay("display_unavailable", err)
+	if config.ScreenOff != nil {
+		watched, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		ctx = watched
+		if config.ScreenOff(ctx) {
+			cancel(errScreenOff)
+		} else {
+			go watchReplayScreen(ctx, config.ScreenOff, cancel)
+		}
+	}
+	finish := func(reason string, err error) {
+		if errors.Is(context.Cause(ctx), errScreenOff) || errors.Is(err, errScreenOff) {
+			m.finishReplay("screen_off", nil)
+			return
+		}
+		m.finishReplay(reason, err)
+	}
+	if ctx.Err() != nil {
+		finish("stopped", ctx.Err())
 		return
+	}
+	if config.CollectPerformance {
+		m.startReplayPerf(ctx, config.Case.Package)
 	}
 	for cycle := 1; config.Loops < 0 || cycle <= config.Loops; cycle++ {
 		m.mu.Lock()
@@ -96,14 +119,18 @@ func (m *Manager) runReplay(ctx context.Context, config ReplayConfig, done chan 
 		m.mu.Unlock()
 		timelineStart := time.Now()
 		startIndex := 0
-		if cycle == 1 {
+		if cycle == 1 || config.EndBefore > 0 {
 			startIndex = config.ResumeFrom
 		}
 		baseOffset := int64(0)
 		if startIndex < len(config.Case.Actions) {
 			baseOffset = config.Case.Actions[startIndex].OffsetMillis
 		}
-		for index := startIndex; index < len(config.Case.Actions); index++ {
+		end := len(config.Case.Actions)
+		if config.EndBefore > 0 {
+			end = config.EndBefore
+		}
+		for index := startIndex; index < end; index++ {
 			action := config.Case.Actions[index]
 			stepID := fmt.Sprintf("%s:cycle-%04d:step-%06d", config.RequestID, cycle, index+1)
 			observationID := fmt.Sprintf("case:%s:%d:%d", strings.TrimPrefix(config.CaseFingerprint, "sha256:"), cycle, index)
@@ -111,12 +138,12 @@ func (m *Manager) runReplay(ctx context.Context, config ReplayConfig, done chan 
 			actionHash := sha256.Sum256(actionBytes)
 			receipt, duplicate, receiptErr := m.replayReceipts.Accept(execution.ActionReceipt{StepID: stepID, ObservationID: observationID, SourceFingerprint: config.CaseFingerprint, ActionFingerprint: hex.EncodeToString(actionHash[:])})
 			if receiptErr != nil {
-				m.finishReplay("safety_stop", receiptErr)
+				finish("safety_stop", receiptErr)
 				return
 			}
 			if duplicate {
 				if receipt.Status == execution.ReceiptFailed || receipt.Status == execution.ReceiptRejected {
-					m.finishReplay("input_failed", errors.New(receipt.Error))
+					finish("input_failed", errors.New(receipt.Error))
 					return
 				}
 				continue
@@ -128,22 +155,48 @@ func (m *Manager) runReplay(ctx context.Context, config ReplayConfig, done chan 
 				select {
 				case <-ctx.Done():
 					timer.Stop()
-					m.finishReplay("stopped", nil)
+					m.replayReceipts.Finish(stepID, execution.ReceiptRejected, "stopped_before_input", context.Cause(ctx).Error(), "", "")
+					finish("stopped", nil)
 					return
 				case <-timer.C:
 				}
 			}
 			if foregroundErr := m.ensureReplayForeground(ctx, config.Case.Package); foregroundErr != nil {
-				m.finishReplay("safety_stop", foregroundErr)
+				m.replayReceipts.Finish(stepID, execution.ReceiptRejected, "foreground_check_failed", foregroundErr.Error(), "", "")
+				finish("safety_stop", foregroundErr)
 				return
 			}
-			if action.Target != nil && m.hierarchy != nil && (action.Type == "tap" || action.Type == "double_tap" || action.Type == "long_press" || action.Type == "swipe") {
+			var width, height int
+			if action.usesCoordinates() {
+				var displayErr error
+				width, height, displayErr = m.replayDisplay(ctx, config.Case)
+				if displayErr != nil {
+					reason := "display_unavailable"
+					if errors.Is(displayErr, errDisplayIncompatible) {
+						reason = "display_incompatible"
+					}
+					m.replayReceipts.Finish(stepID, execution.ReceiptRejected, reason, displayErr.Error(), "", "")
+					finish(reason, displayErr)
+					return
+				}
+			}
+			if config.StrictTarget && hasGuideTarget(action) {
+				bounds, ok := m.guideBounds(ctx, config.Case.Package, action.Target, width, height)
+				if !ok || !action.relocate(bounds) {
+					m.replayReceipts.Finish(stepID, execution.ReceiptRejected, "target_not_ready", "", "", "")
+					finish("target_not_ready", nil)
+					return
+				}
+			} else if action.Target != nil && m.hierarchy != nil && (action.Type == "tap" || action.Type == "double_tap" || action.Type == "long_press" || action.Type == "swipe") {
 				observationContext, cancelObservation := context.WithTimeout(ctx, 750*time.Millisecond)
 				document, hierarchyErr := m.hierarchy.Hierarchy(observationContext)
 				cancelObservation()
 				if hierarchyErr == nil {
-					if relocated, found := relocateTarget(document, *action.Target, width, height); found {
-						action.Start = relocated
+					relocated, match := relocateTarget(document, config.Case.Package, *action.Target, width, height)
+					if match == targetUnavailable || (match == targetLocated && !action.relocate(relocated)) {
+						m.replayReceipts.Finish(stepID, execution.ReceiptRejected, "target_not_ready", "", "", "")
+						finish("target_not_ready", nil)
+						return
 					}
 				}
 			}
@@ -151,12 +204,14 @@ func (m *Manager) runReplay(ctx context.Context, config ReplayConfig, done chan 
 			if action.DurationMillis == 0 && (action.Type == "long_press" || action.Type == "swipe") {
 				action.DurationMillis = 1
 			}
-			if err = m.execute(ctx, action, width, height); err != nil {
+			dispatch := time.Now().UTC()
+			if err := m.executeGuarded(ctx, action, width, height, config); err != nil {
 				reason := "input_failed"
 				if action.Type == "assert_screenshot" {
-					reason = "assertion_failed"
+					reason = "screenshot_unavailable"
 					var assertion *screenshotAssertionError
 					if errors.As(err, &assertion) {
+						reason = "assertion_failed"
 						if path, saveErr := m.saveAssertionFailure(config.Case, index, assertion); saveErr == nil {
 							err = fmt.Errorf("%w; diagnostics=%s", err, filepath.ToSlash(path))
 						} else {
@@ -165,36 +220,87 @@ func (m *Manager) runReplay(ctx context.Context, config ReplayConfig, done chan 
 					}
 				}
 				m.replayReceipts.Finish(stepID, execution.ReceiptFailed, reason, err.Error(), "", "")
-				m.finishReplay(reason, err)
+				finish(reason, err)
 				return
 			}
 			m.replayReceipts.Finish(stepID, execution.ReceiptExecuted, "", "", "", "")
 			m.mu.Lock()
+			if action.Type == "assert_screenshot" {
+				m.replayPassedAssertion = true
+			}
 			m.replay.Completed = index + 1
 			m.mu.Unlock()
+			if config.Case.Incident != nil && index+1 == len(config.Case.Actions) {
+				result, err := checkReplayIncident(ctx, config.Case, dispatch)
+				if err != nil {
+					finish("stopped", err)
+					return
+				}
+				m.mu.Lock()
+				m.replay.IncidentResult = &result
+				m.mu.Unlock()
+			}
 		}
 		if config.Loops > 0 && cycle == config.Loops {
 			break
 		}
 		if waitErr := waitContext(ctx, 400*time.Millisecond); waitErr != nil {
-			m.finishReplay("stopped", nil)
+			finish("stopped", nil)
 			return
 		}
 		if foregroundErr := m.ensureReplayForeground(ctx, config.Case.Package); foregroundErr != nil {
-			m.finishReplay("safety_stop", foregroundErr)
+			finish("safety_stop", foregroundErr)
 			return
 		}
 	}
-	m.finishReplay("completed", nil)
+	finish("completed", nil)
 }
 
 func (m *Manager) execute(ctx context.Context, action Action, width, height int) error {
+	return m.executeGuarded(ctx, action, width, height, ReplayConfig{})
+}
+
+var errScreenOff = errors.New("screen off during replay")
+
+func watchReplayScreen(ctx context.Context, off func(context.Context) bool, cancel context.CancelCauseFunc) {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if off(ctx) {
+				cancel(errScreenOff)
+				return
+			}
+		}
+	}
+}
+
+func (m *Manager) executeGuarded(ctx context.Context, action Action, width, height int, config ReplayConfig) error {
 	x1, y1 := pixel(action.Start.X, width), pixel(action.Start.Y, height)
+	check := func(paths [][4]int, focus bool) error {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if config.ScreenOff != nil && config.ScreenOff(ctx) {
+			return errScreenOff
+		}
+		if config.CheckInput != nil {
+			return config.CheckInput(ctx, paths, focus)
+		}
+		return nil
+	}
+	point := [][4]int{{x1, y1, x1, y1}}
 	var args []string
 	switch action.Type {
 	case "tap":
 		args = []string{"tap", strconv.Itoa(x1), strconv.Itoa(y1)}
 	case "double_tap":
+		if err := check(point, false); err != nil {
+			return err
+		}
 		if _, err := m.executor.Run(ctx, "input", "tap", strconv.Itoa(x1), strconv.Itoa(y1)); err != nil {
 			return err
 		}
@@ -214,6 +320,9 @@ func (m *Manager) execute(ctx context.Context, action Action, width, height int)
 		args = []string{"keyevent", strconv.Itoa(action.KeyCode)}
 	case "text":
 		if action.Focus {
+			if err := check(point, false); err != nil {
+				return err
+			}
 			if _, err := m.executor.Run(ctx, "input", "tap", strconv.Itoa(x1), strconv.Itoa(y1)); err != nil {
 				return err
 			}
@@ -221,10 +330,16 @@ func (m *Manager) execute(ctx context.Context, action Action, width, height int)
 				return err
 			}
 		}
+		if err := check(nil, true); err != nil {
+			return err
+		}
 		if _, err := m.executor.Run(ctx, "input", "keycombination", "113", "29"); err != nil {
 			return err
 		}
 		if err := waitContext(ctx, 100*time.Millisecond); err != nil {
+			return err
+		}
+		if err := check(nil, true); err != nil {
 			return err
 		}
 		if _, err := m.executor.Run(ctx, "input", "keyevent", "67"); err != nil {
@@ -232,6 +347,9 @@ func (m *Manager) execute(ctx context.Context, action Action, width, height int)
 		}
 		if action.Text == "" {
 			return nil
+		}
+		if err := check(nil, true); err != nil {
+			return err
 		}
 		return m.controller.InjectText(ctx, action.Text)
 	case "multi_touch":
@@ -248,6 +366,13 @@ func (m *Manager) execute(ctx context.Context, action Action, width, height int)
 		}
 		for _, contact := range action.Contacts {
 			events = append(events, scrcpy.Event{Type: 0, Operation: "u", Index: contact.Index, PercentX: contact.End.X, PercentY: contact.End.Y})
+		}
+		paths := make([][4]int, 0, len(action.Contacts))
+		for _, c := range action.Contacts {
+			paths = append(paths, [4]int{pixel(c.Start.X, width), pixel(c.Start.Y, height), pixel(c.End.X, width), pixel(c.End.Y, height)})
+		}
+		if err := check(paths, false); err != nil {
+			return err
 		}
 		return m.controller.InjectEvents(ctx, events)
 	case "assert_screenshot":
@@ -269,6 +394,21 @@ func (m *Manager) execute(ctx context.Context, action Action, width, height int)
 		return nil
 	default:
 		return fmt.Errorf("unsupported action: %s", action.Type)
+	}
+	if action.Type == "swipe" {
+		point[0][2], point[0][3] = pixel(action.End.X, width), pixel(action.End.Y, height)
+	}
+	if action.Type == "key" {
+		point = nil
+	}
+	// Back is the generic escape from a protected page. Other key events still
+	// revalidate the current hierarchy so a replay cannot submit a confirmation
+	// through ENTER or an equivalent keyboard action.
+	if action.Type != "key" || action.KeyCode != 4 {
+		focus := action.Type == "key"
+		if err := check(point, focus); err != nil {
+			return err
+		}
 	}
 	_, err := m.executor.Run(ctx, "input", args...)
 	return err
@@ -318,21 +458,62 @@ func waitContext(ctx context.Context, duration time.Duration) error {
 }
 
 func (m *Manager) displaySize(ctx context.Context) (int, int, error) {
-	out, err := m.executor.Run(ctx, "wm", "size")
+	width, height, _, err := m.displayGeometry(ctx)
+	return width, height, err
+}
+
+func (a Action) usesCoordinates() bool {
+	switch a.Type {
+	case "tap", "long_press", "double_tap", "swipe", "multi_touch":
+		return true
+	case "text":
+		return a.Focus
+	}
+	return false
+}
+
+var errDisplayIncompatible = errors.New("display incompatible")
+
+func (m *Manager) replayDisplay(ctx context.Context, c Case) (int, int, error) {
+	width, height, rotation, err := m.displayGeometry(ctx)
 	if err != nil {
 		return 0, 0, err
 	}
-	matches := sizePattern.FindAllStringSubmatch(out, -1)
-	if len(matches) == 0 {
-		return 0, 0, errors.New("display size unavailable")
+	if c.Display == nil && c.Incident == nil && rotation != 0 {
+		return 0, 0, fmt.Errorf("%w: legacy case lacks recording orientation, replay its natural-axis coordinates at rotation 0 or record it again", errDisplayIncompatible)
 	}
-	match := matches[len(matches)-1]
-	width, _ := strconv.Atoi(match[1])
-	height, _ := strconv.Atoi(match[2])
-	if width < 1 || height < 1 {
-		return 0, 0, errors.New("invalid display size")
+	if c.Display != nil && rotation != c.Display.Rotation {
+		return 0, 0, fmt.Errorf("%w: display orientation differs from recording: rotation %d, current %d", errDisplayIncompatible, c.Display.Rotation, rotation)
+	}
+	if c.RecordedWidth > 0 {
+		if err := compatibleDisplay(c.RecordedWidth, c.RecordedHeight, width, height); err != nil {
+			return 0, 0, fmt.Errorf("%w: %w", errDisplayIncompatible, err)
+		}
 	}
 	return width, height, nil
+}
+
+func (m *Manager) displayGeometry(ctx context.Context) (int, int, int, error) {
+	out, err := m.executor.Run(ctx, "wm", "size")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	width, height, ok := sessionpolicy.ParseDisplaySize(out)
+	if !ok {
+		return 0, 0, 0, errors.New("display size unavailable")
+	}
+	rotation, err := m.displayRotation(ctx)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("display rotation: %w", err)
+	}
+	if rotation%2 == 1 {
+		width, height = height, width
+	}
+	return width, height, rotation, nil
+}
+
+func (m *Manager) displayRotation(ctx context.Context) (int, error) {
+	return system.New(m.executor, 2*time.Second).Rotation(ctx)
 }
 
 func pixel(value float64, maximum int) int {

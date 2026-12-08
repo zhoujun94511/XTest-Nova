@@ -1,6 +1,19 @@
 package touchreader
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+func TestKernelClockPreservesTouchDurationDuringDeviceQueries(t *testing.T) {
+	var clock captureClock
+	start := time.Now()
+	down := clock.at("[ 123.000000] EV_SYN SYN_REPORT 00000000", start)
+	up := clock.at("[ 123.040000] EV_SYN SYN_REPORT 00000000", start.Add(time.Second))
+	if gap := up.Sub(down); gap != 40*time.Millisecond {
+		t.Fatalf("touch duration=%v", gap)
+	}
+}
 
 func TestParseDeviceAndProtocolB(t *testing.T) {
 	probe := "add device 1: /dev/input/event7\n  events:\n    ABS_MT_SLOT : min 0, max 9\n    ABS_MT_POSITION_X : min 0, max 1080\n    ABS_MT_POSITION_Y : min 0, max 2400\n  input props:\n    INPUT_PROP_DIRECT\n"

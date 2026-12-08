@@ -2,14 +2,21 @@ package exploration
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 const boundedRenderAttempts = 5
 const targetReplayRetryDelay = 10 * time.Second
+
+var ErrTargetScreenOff = errors.New("screen off before device input")
+
+var ErrTargetReplayStillActive = errors.New("target-page replay is still stopping")
 
 // SetTargetReplay installs the target-page replay used by the current session.
 // The traversal loop calls it when the foreground activity matches, then continues.
@@ -19,7 +26,16 @@ func (m *Manager) SetTargetReplay(replay func(context.Context, string, string, s
 	}
 	m.mu.Lock()
 	m.targetReplay = replay
+	m.targetGuide = nil
 	m.mu.Unlock()
+}
+
+// SetTargetGuide checks recorded controls on each observed target page.
+func (m *Manager) SetTargetGuide(guide func(context.Context, string, string, TargetCase) (bool, bool, error)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.targetGuide = guide
+	m.targetReplay = nil
 }
 
 func (m *Manager) applySessionGuards(ctx context.Context, config Config, loop *runLoop, activity, hierarchy string, analysis *Analysis) loopSignal {
@@ -38,10 +54,11 @@ func (m *Manager) applySessionGuards(ctx context.Context, config Config, loop *r
 	if signal := m.leaveGuardedActivity(ctx, config, activity); signal != loopNext {
 		return signal
 	}
-	if signal := m.replayTargetPage(ctx, config, loop, activity); signal != loopNext {
+	if signal := m.replayTargetPage(ctx, config, loop, activity, hierarchy); signal != loopNext {
 		return signal
 	}
 	filterBlockedControls(analysis, config.ControlBlacklist)
+	onPage(ctx).filter(analysis)
 	if signal := m.coordinateWhenUnlabeled(ctx, config, loop, activity, hierarchy, analysis); signal != loopNext {
 		return signal
 	}
@@ -69,15 +86,16 @@ func (m *Manager) leaveGuardedActivity(ctx context.Context, config Config, activ
 	if activityAllowed(config, activity) {
 		return loopNext
 	}
-	if err := m.executeAction(ctx, Action{Type: "back"}); err != nil {
+	if err := m.executeAction(ctx, activity, Action{Type: "back"}); err != nil {
 		m.finish("safety_stop", err.Error())
 		return loopStop
 	}
 	return loopContinue
 }
 
-func (m *Manager) replayTargetPage(ctx context.Context, config Config, loop *runLoop, activity string) loopSignal {
+func (m *Manager) replayTargetPage(ctx context.Context, config Config, loop *runLoop, activity string, document ...string) loopSignal {
 	m.mu.Lock()
+	guide := m.targetGuide
 	replay := m.targetReplay
 	if m.playedTargets == nil {
 		m.playedTargets = map[string]bool{}
@@ -89,6 +107,46 @@ func (m *Manager) replayTargetPage(ctx context.Context, config Config, loop *run
 	key := ""
 	found := false
 	now := time.Now()
+	if guide != nil && len(document) > 0 {
+		m.mu.Unlock()
+		for _, candidate := range config.TargetCases {
+			key := candidate.Activity + "\x00" + candidate.Task + "\x00" + candidate.Case
+			m.mu.Lock()
+			skip := m.playedTargets[key] || now.Before(m.targetReplayAfter[key])
+			m.mu.Unlock()
+			if skip {
+				continue
+			}
+			advanced, completed, err := guide(ctx, activity, document[0], candidate)
+			if ctx.Err() != nil {
+				return loopStop
+			}
+			if errors.Is(err, ErrTargetScreenOff) {
+				m.finish("screen_off", "")
+				return loopStop
+			}
+			if errors.Is(err, ErrTargetReplayStillActive) {
+				m.finish("safety_stop", err.Error())
+				return loopStop
+			}
+			if err != nil {
+				m.mu.Lock()
+				m.targetReplayAfter[key] = time.Now().Add(targetReplayRetryDelay)
+				m.mu.Unlock()
+				continue
+			}
+			if completed {
+				m.mu.Lock()
+				m.playedTargets[key] = true
+				m.mu.Unlock()
+			}
+			if advanced {
+				m.recordSessionAction(loop, activity, Action{Type: "replay", Text: candidate.Case, Description: candidate.Activity})
+				return loopContinue
+			}
+		}
+		return loopNext
+	}
 	if replay != nil {
 		for _, candidate := range config.TargetCases {
 			if !activityListed(config.Package, activity, []string{candidate.Activity}) {
@@ -108,8 +166,15 @@ func (m *Manager) replayTargetPage(ctx context.Context, config Config, loop *run
 	if !found {
 		return loopNext
 	}
+	// A replay owns its own input stream. Its taps cannot be attributed to an
+	// earlier control selected by the graph explorer.
+	recordIncidentInput(ctx, activity, "unobserved_replay", 0, 0)
 	if err := replay(ctx, target.Activity, target.Task, target.Case); err != nil {
 		if ctx.Err() != nil {
+			return loopStop
+		}
+		if errors.Is(err, ErrTargetReplayStillActive) {
+			m.finish("safety_stop", err.Error())
 			return loopStop
 		}
 		m.mu.Lock()
@@ -134,7 +199,7 @@ func (m *Manager) recordSessionAction(loop *runLoop, from string, action Action)
 		return
 	}
 	number := len(m.steps) + 1
-	m.steps = append(m.steps, Step{
+	m.recordStepLocked(Step{
 		Number: number,
 		StepID: fmt.Sprintf("%s:session-%06d", m.state.RequestID, number),
 		At:     time.Now().UTC(),
@@ -142,6 +207,7 @@ func (m *Manager) recordSessionAction(loop *runLoop, from string, action Action)
 		Action: action,
 	})
 	if loop != nil {
+		m.interruptPendingReplayLocked(loop)
 		loop.pending = len(m.steps) - 1
 		loop.pendingNoteBlocked = false
 	}
@@ -155,8 +221,16 @@ func (m *Manager) recordSessionAction(loop *runLoop, from string, action Action)
 }
 
 func (m *Manager) coordinateWhenUnlabeled(ctx context.Context, config Config, loop *runLoop, activity, hierarchy string, analysis *Analysis) loopSignal {
-	if !renderFallbackEnabled(config.RenderFallbackMode) || analysis == nil || len(analysis.Actions) > 0 || !renderSurface(hierarchy) {
+	if !renderFallbackEnabled(config.RenderFallbackMode) || analysis == nil || analysis.unsafeForBlindGestures || len(analysis.Actions) > 0 || !renderSurface(hierarchy) {
 		return loopNext
+	}
+	if config.AdvancedGestures {
+		m.mu.Lock()
+		gesture := nextAdvancedGesture(config, *analysis, loop, len(m.steps))
+		m.mu.Unlock()
+		if gesture != "" {
+			return loopNext
+		}
 	}
 	if loop.renderActivity != activity {
 		loop.renderActivity = activity
@@ -179,7 +253,10 @@ func (m *Manager) coordinateWhenUnlabeled(ctx context.Context, config Config, lo
 		return loopNext
 	}
 	loop.renderAttempts++
-	if err := m.executeAction(ctx, gesture); err != nil {
+	if onPage(ctx).blocks(gesture) {
+		return loopNext
+	}
+	if err := m.executeAction(ctx, activity, gesture); err != nil {
 		m.finish("safety_stop", err.Error())
 		return loopStop
 	}
@@ -230,6 +307,8 @@ func filterBlockedControls(analysis *Analysis, blocked []string) {
 	for _, action := range analysis.Actions {
 		if !controlBlocked(action, blocked) {
 			kept = append(kept, action)
+		} else {
+			analysis.recordFiltered("control_blacklist")
 		}
 	}
 	analysis.Actions = kept
@@ -267,25 +346,7 @@ func batteryLevel(output string) (int, bool) {
 }
 
 func screenSize(output string) (int, int, bool) {
-	chosen := ""
-	for _, line := range strings.Split(output, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "Override size:") {
-			chosen = strings.TrimSpace(strings.TrimPrefix(line, "Override size:"))
-		} else if chosen == "" && strings.HasPrefix(line, "Physical size:") {
-			chosen = strings.TrimSpace(strings.TrimPrefix(line, "Physical size:"))
-		}
-	}
-	parts := strings.Split(chosen, "x")
-	if len(parts) != 2 {
-		return 0, 0, false
-	}
-	width, widthErr := strconv.Atoi(parts[0])
-	height, heightErr := strconv.Atoi(parts[1])
-	if widthErr != nil || heightErr != nil || width <= 0 || height <= 0 {
-		return 0, 0, false
-	}
-	return width, height, true
+	return sessionpolicy.ParseDisplaySize(output)
 }
 
 func coordinateGesture(seed int64, attempt, width, height int) Action {

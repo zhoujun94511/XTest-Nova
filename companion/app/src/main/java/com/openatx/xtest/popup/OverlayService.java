@@ -1,5 +1,6 @@
 package com.openatx.xtest.popup;
 
+import org.json.JSONObject;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -31,6 +32,7 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import java.text.SimpleDateFormat;
+import java.io.IOException;
 import java.util.Date;
 import java.util.List;
 import java.util.LinkedHashSet;
@@ -82,12 +84,26 @@ public final class OverlayService extends Service {
     private long lastExclusionPublishAt;
     private int recordingX = -1;
     private int recordingY = -1;
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "xtest-nova-overlay-worker");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private final ExecutorService poller = Executors.newSingleThreadExecutor(r -> {
+        Thread thread = new Thread(r, "xtest-nova-overlay-poller");
+        thread.setDaemon(true);
+        return thread;
+    });
+    private static final long AUTOMATION_POLL_INTERVAL_MS = 1500L;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile boolean destroyed;
     private boolean automationSuppressed;
     private boolean autoMinimized;
     private boolean handleRecalled;
+    private volatile AgentClient.Session performanceSession;
+    private volatile AgentClient.Session recordingSession;
+    private volatile AgentClient.Session replaySession;
+    private boolean stoppingSession;
     private static volatile String controlState = "absent";
     private int generation;
     private final Runnable overlayPermissionGuard = new Runnable() {
@@ -145,15 +161,17 @@ public final class OverlayService extends Service {
     }
 
     private void watchAutomationTasks() {
-        if (destroyed) return;
-        worker.execute(() -> {
-            boolean running = automationTaskRunning();
-            runUi(() -> {
-                if (destroyed) return;
-                applyAutomationWindow(running);
-                main.postDelayed(this::watchAutomationTasks, 500);
+        if (destroyed || poller.isShutdown()) return;
+        try {
+            poller.execute(() -> {
+                boolean running = automationTaskRunning();
+                runUi(() -> {
+                    if (destroyed) return;
+                    applyAutomationWindow(running);
+                    main.postDelayed(this::watchAutomationTasks, AUTOMATION_POLL_INTERVAL_MS);
+                });
             });
-        });
+        } catch (RuntimeException ignored) { }
     }
 
     private boolean automationTaskRunning() {
@@ -292,8 +310,18 @@ public final class OverlayService extends Service {
 
     private void showPerformance(String packageName, String appLabel) {
         int token = ++generation;
-        LinearLayout box = column(PANEL); box.addView(compactHeader(appLabel, this::stopPerformance));
+        LinearLayout box = column(PANEL);
         TextView metrics = label("正在打开目标应用…", compactMetricsTextSizeSp(), WHITE); metrics.setPadding(dp(8), dp(6), dp(8), dp(6));
+        LinearLayout header = compactHeader(appLabel, () -> {
+            if (performanceSession == null) { showMain(); return; }
+            stopSession(performanceSession, metrics, () -> {
+                performanceSession = null;
+                showMain();
+            });
+        });
+        View close = header.getChildAt(header.getChildCount() - 1);
+        close.setEnabled(false);
+        box.addView(header);
         metrics.setLineSpacing(dp(1), 1.0f);
         ScrollView scroll = new ScrollView(this); scroll.setFillViewport(false); scroll.addView(metrics);
         box.addView(scroll, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
@@ -301,14 +329,24 @@ public final class OverlayService extends Service {
         worker.execute(() -> {
             try {
                 AgentClient.ensureForeground(packageName);
-                String response = AgentClient.performanceStart(packageName);
+                AgentClient.Session session = AgentClient.performanceStart(packageName);
                 runUi(() -> {
-                    if (token != generation) { worker.execute(() -> { try { AgentClient.performanceStop(); } catch (Exception ignored) { } }); return; }
-                    metrics.setText(AgentClient.formatPerformanceSession(response));
+                    if (token != generation) {
+                        worker.execute(() -> { try { session.stop(); } catch (Exception ignored) { } });
+                        return;
+                    }
+                    performanceSession = session;
+                    close.setEnabled(true);
+                    metrics.setText(AgentClient.formatPerformanceSession(session.startResponse));
                     main.postDelayed(() -> pollPerformance(metrics, token), 1000);
                 });
             } catch (Exception error) {
-                runUi(() -> { if (token == generation) metrics.setText("采样失败\n" + AgentClient.formatAgentError(error)); });
+                runUi(() -> {
+                    if (token == generation) {
+                        metrics.setText("采样失败\n" + AgentClient.formatAgentError(error));
+                        close.setEnabled(true);
+                    }
+                });
             }
         });
     }
@@ -338,7 +376,9 @@ public final class OverlayService extends Service {
             String result;
             boolean reachable = true;
             try {
-                response = AgentClient.performanceState();
+                AgentClient.Session session = performanceSession;
+                if (session == null) throw new IOException("性能会话不存在");
+                response = session.state();
                 result = AgentClient.formatPerformanceSession(response);
             } catch (Exception error) { reachable = false; result = "状态暂时不可达，正在重试\n" + error.getMessage(); }
             boolean running = AgentClient.isRunning(response);
@@ -352,11 +392,25 @@ public final class OverlayService extends Service {
         });
     }
 
-    private void stopPerformance() {
-        ++generation;
+    private void stopSession(AgentClient.Session session, TextView status, Runnable onStopped) {
+        if (stoppingSession) return;
+        if (session == null) { status.setText("会话不存在"); return; }
+        stoppingSession = true;
+        int token = ++generation;
+        status.setText("正在结束会话…");
         worker.execute(() -> {
-            try { AgentClient.performanceStop(); } catch (Exception ignored) { }
-            runUi(this::showMain);
+            try {
+                session.stop();
+                runUi(() -> {
+                    stoppingSession = false;
+                    if (token == generation) onStopped.run();
+                });
+            } catch (Exception error) {
+                runUi(() -> {
+                    stoppingSession = false;
+                    if (token == generation) status.setText("结束失败，可重试\n" + AgentClient.formatAgentError(error));
+                });
+            }
         });
     }
 
@@ -395,6 +449,7 @@ public final class OverlayService extends Service {
     }
 
     private void startRecording(String packageName, String task, String name, TextView state) {
+        int token = ++generation;
         state.setText("正在打开目标应用…");
         worker.execute(() -> {
             try {
@@ -405,8 +460,13 @@ public final class OverlayService extends Service {
                 int handleHeight = recordingHandleHeight();
                 int[] anchor = recordingAnchor(handleWidth, handleHeight);
                 String exclusion = excludedBoundsFromWindow(anchor[0], anchor[1], handleWidth, handleHeight);
-                AgentClient.recordingStart(packageName, task, name, exclusion);
+                AgentClient.Session session = AgentClient.recordingStart(packageName, task, name, exclusion);
                 runUi(() -> {
+                    if (destroyed || token != generation) {
+                        worker.execute(() -> { try { session.stop(); } catch (Exception ignored) { } });
+                        return;
+                    }
+                    recordingSession = session;
                     recordingX = -1;
                     recordingY = -1;
                     showRecordingCollapsed(packageName);
@@ -426,11 +486,12 @@ public final class OverlayService extends Service {
         box.addView(handle);
         box.addView(label(packageName, 12, WHITE));
         TextView state = label("已记录 0 个动作", 12, Color.LTGRAY); box.addView(state);
-        box.addView(menuButton("采集最终文本", WHITE, v -> appendRecordingAction(state, AgentClient::recordingFocusedText)));
-        box.addView(menuButton("记录返回键", WHITE, v -> appendRecordingAction(state, AgentClient::recordingBack)));
-        box.addView(menuButton("截图断言", WHITE, v -> appendRecordingAction(state, AgentClient::recordingScreenshot)));
+        box.addView(menuButton("采集最终文本", WHITE, v -> appendRecordingAction(state, this::recordingFocusedText)));
+        box.addView(menuButton("记录返回键", WHITE, v -> appendRecordingAction(state, this::recordingBack)));
+        box.addView(menuButton("截图断言", WHITE, v -> appendRecordingAction(state, this::recordingScreenshot)));
         box.addView(menuButton("完成", WHITE, v -> finishRecording(packageName, state)));
         box.addView(menuButton("收起", AMBER, v -> {
+            if (stoppingSession) return;
             rememberRecordingAnchor();
             showRecordingCollapsed(packageName);
         }));
@@ -466,7 +527,8 @@ public final class OverlayService extends Service {
         String body = estimatedExpandedExclusion();
         worker.execute(() -> {
             try {
-                if (body != null) AgentClient.recordingExcludedBounds(body);
+                AgentClient.Session session = recordingSession;
+                if (body != null && session != null) session.update("PUT", "/excluded-bounds", body);
             } catch (Exception ignored) { }
             runUi(() -> showRecordingRunning(packageName));
         });
@@ -481,10 +543,30 @@ public final class OverlayService extends Service {
         });
     }
 
+    private String recordingFocusedText() throws IOException {
+        AgentClient.Session session = recordingSession;
+        if (session == null) throw new IOException("录制会话不存在");
+        return AgentClient.recordingFocusedText(session);
+    }
+
+    private String recordingBack() throws IOException {
+        AgentClient.Session session = recordingSession;
+        if (session == null) throw new IOException("录制会话不存在");
+        return AgentClient.recordingBack(session);
+    }
+
+    private String recordingScreenshot() throws IOException {
+        AgentClient.Session session = recordingSession;
+        if (session == null) throw new IOException("录制会话不存在");
+        return AgentClient.recordingScreenshot(session);
+    }
+
     private void pollRecording(TextView state, int token) {
         worker.execute(() -> {
             try {
-                String response = AgentClient.recordingState();
+                AgentClient.Session session = recordingSession;
+                if (session == null) throw new IOException("录制会话不存在");
+                String response = session.state();
                 runUi(() -> {
                     if (token != generation) return;
                     state.setText(recordingStatusText(state, AgentClient.actions(response)));
@@ -501,13 +583,9 @@ public final class OverlayService extends Service {
     }
 
     private void finishRecording(String packageName, TextView state) {
-        ++generation;
-        state.setText("保存中…");
-        worker.execute(() -> {
-            try {
-                AgentClient.recordingStop();
-                runUi(() -> showSavedCases(packageName));
-            } catch (Exception error) { runUi(() -> state.setText("保存失败：" + error.getMessage())); }
+        stopSession(recordingSession, state, () -> {
+            recordingSession = null;
+            showSavedCases(packageName);
         });
     }
 
@@ -543,7 +621,7 @@ public final class OverlayService extends Service {
                             LinearLayout row = new LinearLayout(this);
                             row.setOrientation(LinearLayout.HORIZONTAL);
                             row.setGravity(Gravity.CENTER_VERTICAL);
-                            Button play = menuButton(display + "  (" + entry.actions + ")", WHITE,
+                            Button play = menuButton(display + "  (" + entry.actions + ")\n" + entry.recordedAt, WHITE,
                                     v -> confirmReplay(packageName, entry));
                             play.setContentDescription("case:" + entry.id);
                             Button delete = menuButton("删除", RED, v -> confirmDeleteSavedCase(packageName, entry));
@@ -598,22 +676,141 @@ public final class OverlayService extends Service {
         LinearLayout box = column(PANEL);
         box.addView(titleBar("回放用例"));
         box.addView(label(display, 14, WHITE));
-        box.addView(menuButton("回放一次", WHITE, v -> startSavedReplay(packageName, entry, 1)));
-        box.addView(menuButton("循环播放", AMBER, v -> startSavedReplay(packageName, entry, -1)));
+        CheckBox performance = new CheckBox(this);
+        performance.setText("同时采集性能"); performance.setTextColor(WHITE); box.addView(performance);
+        box.addView(menuButton("回放一次", WHITE, v -> startSavedReplay(packageName, entry, 1, 0, 0, performance.isChecked())));
+        box.addView(menuButton("循环播放", AMBER, v -> startSavedReplay(packageName, entry, -1, 0, 0, performance.isChecked())));
+        box.addView(menuButton("单步与区段", WHITE, v -> replayRange(packageName, entry, performance.isChecked())));
+        box.addView(menuButton("最近回放结果", WHITE, v -> {
+            final int token=generation;
+            worker.execute(() -> {
+                try {
+                    JSONObject result=AgentClient.latestReplay(entry.id);
+                    runUi(() -> {if(token==generation) showReplayResult(packageName,result);});
+                } catch(Exception error){runUi(() -> {if(token==generation) showMessage("读取失败",error.getMessage());});}
+            });
+        }));
         box.addView(menuButton("取消", WHITE, v -> showSavedCases(packageName)));
         replace(box, largePanelWidth(), WindowManager.LayoutParams.WRAP_CONTENT, false, 0, 0);
     }
 
-    private void startSavedReplay(String packageName, AgentClient.CaseEntry entry, int loops) {
+    private void startSavedReplay(String packageName, AgentClient.CaseEntry entry, int loops,int first,int end,boolean performance) {
         showReplayPreparing(packageName, entry.name);
+        int token = generation;
         worker.execute(() -> {
             try {
                 String caseJson = AgentClient.recordingCase(entry.id);
                 AgentClient.ensureForeground(AgentClient.packageFromCase(caseJson, packageName));
-                AgentClient.replayStart(caseJson, loops);
-                runUi(() -> showReplayRunning(packageName, entry.name));
+                AgentClient.Session session = AgentClient.replayStart(caseJson, loops, first, end, performance);
+                runUi(() -> {
+                    if (destroyed || token != generation) {
+                        worker.execute(() -> { try { session.stop(); } catch (Exception ignored) { } });
+                        return;
+                    }
+                    replaySession = session;
+                    showReplayRunning(packageName, entry.name);
+                });
             } catch (Exception error) { runUi(() -> showMessage("回放失败", AgentClient.formatAgentError(error))); }
         });
+    }
+
+    private void replayRange(String pkg, AgentClient.CaseEntry entry, boolean performance) {
+        int token=++generation;
+        LinearLayout box=column(PANEL); box.addView(titleBar("单步与区段"));
+        if (entry.actions == 0) {
+            box.addView(label("此用例没有动作", 14, WHITE));
+        } else {
+            NumberSetting first=settingNumberField("开始步骤","步骤从 1 开始。","",1);
+            NumberSetting last=settingNumberField("结束步骤","包含此步骤。","",entry.actions);
+            NumberSetting count=settingNumberField("区段重复次数","每轮只执行选定步骤，最多 50 轮。","",1);
+            ScrollView scroll=new ScrollView(this);LinearLayout fields=column(PANEL);
+            fields.addView(first.view); fields.addView(last.view); fields.addView(count.view);
+            fields.addView(menuButton("执行单步",WHITE,v->{
+                int n=bounded(first.input,1,1,entry.actions);
+                startSavedReplay(pkg,entry,1,n-1,n,performance);
+            }));
+            fields.addView(menuButton("执行区段",WHITE,v->{
+                int n=bounded(first.input,1,1,entry.actions);
+                int end=bounded(last.input,entry.actions,1,entry.actions);
+                if(end<n){last.input.setError("结束步骤须大于等于开始步骤"); return;}
+                startSavedReplay(pkg,entry,bounded(count.input,1,1,50),n-1,end,performance);
+            }));
+            fields.addView(menuButton("编辑开始步骤",WHITE,v ->
+                    openStepEditor(pkg, entry, bounded(first.input,1,1,entry.actions)-1, token, false)));
+            fields.addView(menuButton("在开始步骤前插入",WHITE,v ->
+                    openStepEditor(pkg, entry, bounded(first.input,1,1,entry.actions)-1, token, true)));
+            scroll.addView(fields);box.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        }
+        box.addView(menuButton("返回",WHITE,v->confirmReplay(pkg,entry)));
+        replace(box,largePanelWidth(),largePanelHeight(),true,0,0);
+    }
+
+    private void openStepEditor(String pkg, AgentClient.CaseEntry entry, int index, int token, boolean insertBefore) {
+        worker.execute(() -> {
+            try {
+                JSONObject value = new JSONObject(AgentClient.recordingCase(entry.id));
+                JSONObject action = value.getJSONArray("actions").getJSONObject(index);
+                runUi(() -> {
+                    if (token == generation) editSavedStep(pkg, entry, index, value, action, insertBefore);
+                });
+            } catch (Exception error) {
+                runUi(() -> { if (token == generation) showMessage("读取失败", error.getMessage()); });
+            }
+        });
+    }
+
+    private void editSavedStep(String pkg,AgentClient.CaseEntry entry,int index,JSONObject original,JSONObject action,boolean insertBefore) {
+        int token=++generation;
+        LinearLayout box=column(PANEL);box.addView(titleBar(insertBefore ? "在第 "+(index+1)+" 步前插入" : "编辑第 "+(index+1)+" 步"));
+        box.addView(label("动作类型与定位、坐标、时序均可编辑。保存后可从用例列表选择新版本。",12,Color.LTGRAY));
+        EditText editor=new EditText(this);editor.setTextColor(WHITE);editor.setGravity(Gravity.TOP);
+        try{editor.setText(action.toString(2));}catch(Exception ignored){editor.setText(action.toString());}
+        editor.setSingleLine(false);box.addView(editor,new LinearLayout.LayoutParams(-1,0,1));
+        Button save=menuButton("保存为新版本",WHITE,v->{
+            JSONObject updated;
+            try{updated=new JSONObject(editor.getText().toString());}catch(Exception error){editor.setError(error.getMessage());return;}
+            v.setEnabled(false);
+            worker.execute(()->{
+                try{
+                    AgentClient.reviseStep(entry.id,original.getString("integrity"),index,updated,insertBefore);
+                    runUi(()->{if(token==generation)showSavedCases(pkg);});
+                }catch(Exception error){runUi(()->{if(token==generation){v.setEnabled(true);editor.setError(error.getMessage());}});}
+            });
+        });
+        box.addView(save);box.addView(menuButton("取消",WHITE,v->confirmReplay(pkg,entry)));
+        replace(box,largePanelWidth(),largePanelHeight(),true,0,0);
+    }
+
+    private void showReplayResult(String pkg,JSONObject result) {
+        ++generation;
+        LinearLayout box=column(PANEL);box.addView(titleBar("回放结果"));
+        ScrollView scroll=new ScrollView(this); LinearLayout body=column(PANEL);
+        if(result==null){body.addView(label("尚无此版本的回放结果",14,WHITE));}
+        else {
+            String info=result.optString("endedAt")+"\n"+result.optString("stopReason")+" · "+result.optString("verdict")
+                    +"\n已执行至第 "+result.optInt("completedActions")+" 步";
+            body.addView(label(info,14,WHITE));
+            for(String field:new String[]{"error","performanceError","performancePath","artifactDir"}){
+                String value=result.optString(field);
+                if(!value.isEmpty()) body.addView(label(value,12,Color.LTGRAY));
+            }
+            JSONObject perf=result.optJSONObject("performanceSummary");
+            if(perf!=null){
+                body.addView(label("性能样本 "+perf.optInt("rows")+" 条，失败 "+perf.optInt("failedSamples")+" 条",13,WHITE));
+                JSONObject metrics=perf.optJSONObject("metrics");
+                if(metrics!=null){
+                    java.util.Iterator<String> keys=metrics.keys();
+                    while(keys.hasNext()){
+                        String key=keys.next();JSONObject metric=metrics.optJSONObject(key);
+                        if(metric!=null && metric.optInt("count")>0)
+                            body.addView(label(String.format(Locale.ROOT,"%s  均值 %.2f  P95 %.2f",key,metric.optDouble("average"),metric.optDouble("p95")),12,Color.LTGRAY));
+                    }
+                }
+            }
+        }
+        scroll.addView(body);box.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        box.addView(menuButton("返回用例",WHITE,v->showSavedCases(pkg)));
+        replace(box,largePanelWidth(),largePanelHeight(),false,0,0);
     }
 
     private void showReplayPreparing(String packageName, String caseName) {
@@ -631,10 +828,10 @@ public final class OverlayService extends Service {
         LinearLayout box = column(PANEL);
         box.addView(label("回放中", 18, RED)); box.addView(label(caseName, 13, WHITE));
         TextView state = label(packageName, 12, Color.LTGRAY); box.addView(state);
-        box.addView(menuButton("停止", RED, v -> {
-            asyncState(state, AgentClient::replayStop, "回放已停止");
-            main.postDelayed(() -> showSavedCases(packageName), 500);
-        }));
+        box.addView(menuButton("停止", RED, v -> stopSession(replaySession, state, () -> {
+            replaySession = null;
+            showSavedCases(packageName);
+        })));
         replace(box, dp(compactWidthDp()), WindowManager.LayoutParams.WRAP_CONTENT, false,
                 dp(FLOATING_PANEL_MARGIN_DP), dp(FLOATING_PANEL_BOTTOM_DP));
         pollReplay(packageName, state, token);
@@ -644,7 +841,11 @@ public final class OverlayService extends Service {
         worker.execute(() -> {
             String response;
             boolean reachable = true;
-            try { response = AgentClient.replayState(); }
+            try {
+                AgentClient.Session session = replaySession;
+                if (session == null) throw new IOException("回放会话不存在");
+                response = session.state();
+            }
             catch (Exception error) { reachable = false; response = "回放状态暂时不可达\n" + error.getMessage(); }
             String result = response;
             boolean retry = !reachable;
@@ -653,15 +854,13 @@ public final class OverlayService extends Service {
                 if (retry) {
                     state.setText(result);
                     main.postDelayed(() -> pollReplay(packageName, state, token), 2000);
-                } else if (AgentClient.isRunning(result)) {
+                } else if (AgentClient.isRunning(result) || result.contains("\"finalizing\":true")) {
                     String progress = AgentClient.formatReplayProgress(result);
                     if (!progress.isEmpty()) state.setText(progress);
                     main.postDelayed(() -> pollReplay(packageName, state, token), 300);
-                } else if (AgentClient.isCompleted(result)) {
-                    state.setText("回放完成");
-                    main.postDelayed(() -> { if (token == generation) showSavedCases(packageName); }, 700);
-                } else {
-                    state.setText("回放失败\n" + AgentClient.compact(result));
+                 } else {
+                    try { showReplayResult(packageName, new JSONObject(result)); }
+                    catch(Exception error){state.setText("回放结果解析失败");}
                 }
             });
         });
@@ -721,7 +920,7 @@ public final class OverlayService extends Service {
             try {
                 AgentClient.monkeyStart(draft.packageName, draft.durationMinutes, draft.throttleMillis, draft.batteryThreshold,
                         draft.allowedActivities(), draft.blockedActivities(), draft.targets(), draft.blockedControls(), draft.targetCases,
-                        draft.renderFallbackMode, draft.engine);
+                        draft.renderFallbackMode, draft.engine, draft);
                 RecentMonkeyApps.record(this, draft.packageName);
                 runUi(() -> {
                     showMinimized();
@@ -844,6 +1043,17 @@ public final class OverlayService extends Service {
         ++generation;
         LinearLayout box = column(PANEL); box.addView(titleBar("高级配置"));
         box.addView(sectionHint("仅对本次任务生效", "这些规则随当前 Monkey 会话创建；广告触发应用重启时继续有效，任务结束后自动失效，不会保存为设备永久设置。"));
+        CheckBox screenOff=new CheckBox(this);
+        screenOff.setText("熄屏时停止探索"); screenOff.setTextColor(WHITE);
+        screenOff.setChecked(draft.stopOnScreenOff);
+        screenOff.setOnCheckedChangeListener((button,checked)->draft.stopOnScreenOff=checked);
+        box.addView(screenOff);
+        CheckBox gestures=new CheckBox(this);
+        gestures.setText("扩展手势（缩放、旋转）"); gestures.setTextColor(WHITE);
+        gestures.setChecked(draft.advancedGestures);
+        gestures.setOnCheckedChangeListener((button,checked)->draft.advancedGestures=checked);
+        box.addView(gestures);
+        box.addView(menuButton("协作组件", WHITE, v -> showHandoffEditor(draft)));
         box.addView(menuButton("控件跳过规则：" + draft.blockedControlSummary(), WHITE,
                 v -> showControlRuleEditor(draft)));
         box.addView(menuButton("目标页关联用例：" + (draft.targetCases.isEmpty() ? "未设置" : "已设置"), WHITE,
@@ -851,6 +1061,48 @@ public final class OverlayService extends Service {
         box.addView(sectionHint("作用说明", "控件规则只跳过匹配的候选控件，不退出整页；目标页用例用于到达指定页面后触发已有录制用例。"));
         box.addView(menuButton("返回", WHITE, v -> showMonkey(draft)));
         replace(box, largePanelWidth(), WindowManager.LayoutParams.WRAP_CONTENT, true, 0, 0);
+    }
+
+    private void showHandoffEditor(MonkeyDraft draft) {
+        ++generation;
+        LinearLayout box=column(PANEL); box.addView(titleBar("协作组件"));
+        box.addView(label("每行填写一个外部包名/Activity。到达时最多等待 15 秒，允许返回被测应用。",13,WHITE));
+        EditText names=textField("包名/Activity"); names.setSingleLine(false);
+        names.setText(draft.handoffActivities.replace(',','\n')); box.addView(names);
+        box.addView(menuButton("保存",WHITE,v->{draft.handoffActivities=names.getText().toString().replace('\n',',');showMonkeyAdvanced(draft);}));
+        box.addView(menuButton("取消",WHITE,v->showMonkeyAdvanced(draft)));
+        replace(box,largePanelWidth(),WindowManager.LayoutParams.WRAP_CONTENT,true,0,0);
+    }
+
+    private void chooseBlockedControl(MonkeyDraft draft) {
+        final int viewGeneration=++generation;
+        LinearLayout panel=column(PANEL); panel.addView(titleBar("选择目标页控件"));
+        TextView state=label("正在读取目标应用当前页面…",13,WHITE); panel.addView(state);
+        LinearLayout list=column(PANEL); ScrollView scroll=new ScrollView(this); scroll.addView(list);
+        panel.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        panel.addView(menuButton("返回",WHITE,v->showControlRuleEditor(draft)));
+        replace(panel,largePanelWidth(),largePanelHeight(),false,0,0);
+        worker.execute(()->{
+            try {
+                org.json.JSONArray choices=AgentClient.controlChoices(draft.packageName);
+                runUi(()->{
+                    if(viewGeneration!=generation)return;
+                    state.setText(choices.length()==0?"当前页面没有可选择的目标控件":"点击要排除的控件");
+                    for(int i=0;i<choices.length();i++) {
+                        org.json.JSONObject row=choices.optJSONObject(i);
+                        if(row==null)continue;
+                        String label=row.optString("label")+" · "+row.optString("attribute")+"="+row.optString("value");
+                        list.addView(menuButton(label,WHITE,v->{
+                            if(draft.blockedRegions.size()>=64){state.setText("最多可选 64 项");return;}
+                            org.json.JSONObject rule=new org.json.JSONObject();
+                            try {for(String field:new String[]{"activity","attribute","value"})rule.put(field,row.getString(field));}
+                            catch(org.json.JSONException invalid){state.setText("无法读取控件标识");return;}
+                            draft.blockedRegions.put(rule.toString(),rule);showControlRuleEditor(draft);
+                        }));
+                    }
+                });
+            } catch(Exception error) {runUi(()->{if(viewGeneration==generation)state.setText(AgentClient.formatAgentError(error));});}
+        });
     }
 
     private void showControlRuleEditor(MonkeyDraft draft) {
@@ -861,6 +1113,7 @@ public final class OverlayService extends Service {
         TextView state = label("已添加 " + draft.blockedControls.size() + " 条", 13, Color.LTGRAY);
         LinearLayout list = column(PANEL); ScrollView scroll = new ScrollView(this); scroll.addView(list);
         renderControlRules(list, draft, state);
+        box.addView(menuButton("从目标界面选择",WHITE,v->chooseBlockedControl(draft)));
         box.addView(menuButton("添加规则", WHITE, v -> {
             String value = input.getText().toString().trim();
             if (value.isEmpty()) { state.setText("请输入控件文字或资源 ID"); return; }
@@ -875,7 +1128,13 @@ public final class OverlayService extends Service {
 
     private void renderControlRules(LinearLayout list, MonkeyDraft draft, TextView state) {
         list.removeAllViews();
-        if (draft.blockedControls.isEmpty()) {
+        for (String key : new LinkedHashSet<>(draft.blockedRegions.keySet())) {
+            org.json.JSONObject r=draft.blockedRegions.get(key);
+            list.addView(menuButton("移除 "+r.optString("activity")+" · "+r.optString("value"),AMBER,v->{
+                draft.blockedRegions.remove(key);renderControlRules(list,draft,state);
+            }));
+        }
+        if (draft.blockedControls.isEmpty() && draft.blockedRegions.isEmpty()) {
             list.addView(label("暂无规则，默认由安全策略和动态权重处理。", 13, Color.LTGRAY));
         } else {
             for (String rule : new LinkedHashSet<>(draft.blockedControls)) {
@@ -884,7 +1143,7 @@ public final class OverlayService extends Service {
                 }));
             }
         }
-        state.setText("已添加 " + draft.blockedControls.size() + " 条");
+        state.setText(draft.blockedControlSummary());
     }
 
     private void showTargetCaseEditor(MonkeyDraft draft) {
@@ -973,16 +1232,6 @@ public final class OverlayService extends Service {
     }
 
     private interface Request { String run() throws Exception; }
-    private void asyncState(TextView state, Request request, String success) {
-        state.setText("处理中…");
-        worker.execute(() -> {
-            try {
-                String response = request.run();
-                runUi(() -> state.setText(success + (AgentClient.isRunning(response) ? "" : "\n" + AgentClient.compact(response))));
-            } catch (Exception error) { runUi(() -> state.setText("操作失败：" + error.getMessage())); }
-        });
-    }
-
     private EditText numberField(String hint, String value) {
         EditText field = new EditText(this); field.setHint(hint); field.setText(value); field.setSingleLine(true);
         field.setInputType(android.text.InputType.TYPE_CLASS_NUMBER); field.setTextColor(WHITE); field.setHintTextColor(Color.GRAY);
@@ -1123,7 +1372,12 @@ public final class OverlayService extends Service {
         }
         if (body == null) return;
         final String payload = body;
-        worker.execute(() -> { try { AgentClient.recordingExcludedBounds(payload); } catch (Exception ignored) { } });
+        worker.execute(() -> {
+            try {
+                AgentClient.Session session = recordingSession;
+                if (session != null) session.update("PUT", "/excluded-bounds", payload);
+            } catch (Exception ignored) { }
+        });
     }
 
     private String estimatedExpandedExclusion() {
@@ -1192,7 +1446,7 @@ public final class OverlayService extends Service {
                 Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY : WindowManager.LayoutParams.TYPE_PHONE,
                 focusable ? WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL : WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
                 PixelFormat.TRANSLUCENT);
-        params.gravity = Gravity.TOP | Gravity.END; params.x = x; params.y = y;
+        params.gravity = Gravity.TOP | Gravity.RIGHT; params.x = x; params.y = y;
         try { manager.addView(next, params); view = next; overlayParams = params; controlState = "visible"; }
         catch (SecurityException | WindowManager.BadTokenException error) { view = null; overlayParams = null; stopSelf(); }
     }
@@ -1213,7 +1467,22 @@ public final class OverlayService extends Service {
     private void runUi(Runnable runnable) { main.post(() -> { if (!destroyed) runnable.run(); }); }
 
     @Override public void onDestroy() {
-        destroyed = true; ++generation; worker.shutdownNow(); main.removeCallbacksAndMessages(null);
+        destroyed = true; ++generation; worker.shutdownNow(); poller.shutdownNow(); main.removeCallbacksAndMessages(null);
+        final AgentClient.Session perf = performanceSession;
+        final AgentClient.Session rec = recordingSession;
+        final AgentClient.Session rep = replaySession;
+        performanceSession = null;
+        recordingSession = null;
+        replaySession = null;
+        if (perf != null || rec != null || rep != null) {
+            Thread cleanup = new Thread(() -> {
+                if (perf != null) try { perf.stop(); } catch (Exception ignored) { }
+                if (rec != null) try { rec.stop(); } catch (Exception ignored) { }
+                if (rep != null) try { rep.stop(); } catch (Exception ignored) { }
+            }, "xtest-nova-overlay-cleanup");
+            cleanup.setDaemon(true);
+            cleanup.start();
+        }
         if (view != null && manager != null) try { manager.removeView(view); } catch (IllegalArgumentException ignored) { }
         view = null; overlayParams = null; controlState = "absent"; super.onDestroy();
     }

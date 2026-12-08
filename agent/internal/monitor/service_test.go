@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	novasystem "github.com/zhoujun94511/xtest-nova/agent/internal/system"
 )
 
 type failedListener struct{ err error }
@@ -117,5 +118,49 @@ func TestCloseTerminatesActiveConnections(t *testing.T) {
 		if errors.As(err, &netErr) && netErr.Timeout() {
 			t.Fatalf("connection close did not unblock reader: %v", err)
 		}
+	}
+}
+
+type blockingCollector struct {
+	started   chan struct{}
+	cancelled chan struct{}
+}
+
+func (b blockingCollector) Performance(ctx context.Context, _ string) (novasystem.Performance, error) {
+	close(b.started)
+	<-ctx.Done()
+	close(b.cancelled)
+	return novasystem.Performance{}, ctx.Err()
+}
+
+func TestCloseCancelsInFlightPerformanceSampling(t *testing.T) {
+	collector := blockingCollector{started: make(chan struct{}), cancelled: make(chan struct{})}
+	service := New(collector, "127.0.0.1:0")
+	if err := service.Start(); err != nil {
+		t.Fatal(err)
+	}
+	service.mu.Lock()
+	address := service.listener.Addr().String()
+	service.mu.Unlock()
+	connection, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = connection.Close() }()
+	if _, err := connection.Write([]byte("com.example.app\n")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-collector.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("collector did not start")
+	}
+	if err := service.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-collector.cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("service close did not cancel in-flight performance sampling")
 	}
 }

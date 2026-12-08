@@ -84,8 +84,15 @@ if ($performanceStarted) {
         $performanceHeaders=@{'X-XTest-Session-Id'=[string]$performanceState.identity.sessionId;'X-XTest-Owner-Token'=[string]$performanceState.identity.ownerToken}
         $perfState = Invoke-RestMethod "$base/v1/performance/sessions/current" -Method Delete -Headers $performanceHeaders -TimeoutSec 60
         if ($perfState.path) {
-            $performanceCsvLocal = Join-Path $runDir 'performance.csv'
-            Invoke-Adb @('pull', $perfState.path, $performanceCsvLocal) | Out-Null
+            $stagedCsv = Join-Path $runDir ("performance." + [guid]::NewGuid().ToString('N') + ".tmp")
+            try {
+                Invoke-Adb @('pull', $perfState.path, $stagedCsv) | Out-Null
+                $destination = Join-Path $runDir 'performance.csv'
+                Move-Item -LiteralPath $stagedCsv -Destination $destination -Force
+                $performanceCsvLocal = $destination
+            } finally {
+                if (Test-Path -LiteralPath $stagedCsv) { Remove-Item -LiteralPath $stagedCsv -Force }
+            }
         }
     } catch {
         Write-Warning "Performance session cleanup failed: $($_.Exception.Message)"

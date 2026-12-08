@@ -2,19 +2,30 @@ package evaluation
 
 import (
 	"errors"
+	"math"
 	"strings"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/exploration"
 )
+
+const DefaultBreadthTolerancePercent = 10.0
+
+func ValidateBreadthTolerance(v float64) error {
+	if math.IsNaN(v) || v < 0 || v > 100 {
+		return errors.New("breadthTolerancePercent must be between 0 and 100")
+	}
+	return nil
+}
 
 type Scenario struct {
 	SchemaVersion            string             `json:"schemaVersion"`
 	Name                     string             `json:"name"`
 	Description              string             `json:"description,omitempty"`
 	CoverageTolerancePercent float64            `json:"coverageTolerancePercent,omitempty"`
+	BreadthTolerancePercent  *float64           `json:"breadthTolerancePercent,omitempty"`
 	WallClockSeconds         int                `json:"wallClockSeconds,omitempty"`
 	Evidence                 EvidencePlan       `json:"evidence,omitempty"`
-	SafetyAudit              SafetyAuditPlan    `json:"safetyAudit,omitempty"`
+	SafetyAudit              *SafetyAuditPlan   `json:"safetyAudit,omitempty"`
 	Config                   exploration.Config `json:"config"`
 }
 
@@ -39,6 +50,11 @@ func (s Scenario) Validate() error {
 	if s.CoverageTolerancePercent < 0 || s.CoverageTolerancePercent > 100 {
 		return errors.New("coverageTolerancePercent must be between 0 and 100")
 	}
+	if s.BreadthTolerancePercent != nil {
+		if err := ValidateBreadthTolerance(*s.BreadthTolerancePercent); err != nil {
+			return err
+		}
+	}
 	if s.WallClockSeconds < 0 || s.WallClockSeconds > 86400 {
 		return errors.New("wallClockSeconds must be between 0 and 86400")
 	}
@@ -50,7 +66,7 @@ func (s Scenario) Validate() error {
 			return errors.New("evidence screenshots must use before, middle, or after checkpoints")
 		}
 	}
-	if s.SafetyAudit.MaximumDangerousActions < 0 {
+	if s.SafetyAudit != nil && s.SafetyAudit.MaximumDangerousActions < 0 {
 		return errors.New("maximumDangerousActions must not be negative")
 	}
 	if !s.Config.Execute {

@@ -11,8 +11,10 @@ import java.util.regex.*;
 public final class Main {
     private static final long EXHAUSTED_RESTART_MIN_DELAY_MILLIS = 1000L;
     private static final long EXHAUSTED_RESTART_MAX_DELAY_MILLIS = 1500L;
+    private static final Set<String> HANDOFF_LABELS = LexiconConfig.current().sceneSet("handoffLabels");
     public static void main(String[] args) throws Exception {
         if (args.length == 1 && "--self-test".equals(args[0])) {
+            LexiconConfig.selfTest();
             longRunSelfTest();
             NodeExplorer.selfTest();
             AdScenePolicy.selfTest();
@@ -24,6 +26,7 @@ public final class Main {
             HierarchyFailurePolicy.selfTest();
             GenerationPingPongGuard.selfTest();
             RenderContextQuarantine.selfTest();
+            TouchExclusions.selfTest();
             ShellInput.selfTest();
             return;
         }
@@ -36,11 +39,22 @@ public final class Main {
         if (stop.exists() && !stop.delete()) throw new IOException("Cannot clear stop marker");
         Random random = new Random(config.seed);
         ShellInput input = new ShellInput();
-        input.wakeAndDismissKeyguard();
-        input.run("monkey", "-p", config.packageName, "-c", "android.intent.category.LAUNCHER", "1");
-        SafeTouchRegion safeTouchRegion = input.safeTouchRegion();
+        input.stopOnScreenOff = config.stopOnScreenOff;
+        if (config.stopOnScreenOff && input.screenIsOff()) {
+            log("screen_off", config, 0);
+            return;
+        }
+        try {
+            input.wakeAndDismissKeyguard();
+            input.launchApp(config.packageName);
+        } catch (ShellInput.ScreenOff stopped) {
+            log("screen_off", config, 0);
+            return;
+        }
         Guard guard = new Guard(config, input);
+        input.incidentGuard = guard;
         SpecialHandler specialHandler = new SpecialHandler(config, input);
+        ExplorationRecovery recovery = specialHandler.recovery;
         NodeExplorer explorer = new NodeExplorer(config, input);
         CoordinateFallbackController fallbackController = new CoordinateFallbackController(config.renderFallbackMode);
         CoordinateActionEvidence coordinateEvidence = new CoordinateActionEvidence(config.packageName);
@@ -48,23 +62,43 @@ public final class Main {
         GenerationPingPongGuard generationPingPongGuard = new GenerationPingPongGuard();
         RenderContextQuarantine renderContextQuarantine = new RenderContextQuarantine();
         long end = System.currentTimeMillis() + config.durationSeconds * 1000L;
+        input.touchObservation = (activity, observed) -> {
+            String xml = NodeExplorer.dumpHierarchy("http://127.0.0.1:7912/v1/hierarchy/raw", end, stop);
+            if (xml == null || !activity.equals(Guard.currentActivity(input))
+                    || !withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) return null;
+            if (!xml.equals(observed)) input.exclusions.update(config, activity, xml);
+            return xml;
+        };
         long initialSettleUntil = System.currentTimeMillis() + 8000L;
-        long entryHoldUntil = 0L;
-        String entryHoldActivity = "";
+        int observedLaunch = recovery.launchGeneration;
         long handoffQuietUntil = 0L;
         String handoffQuietActivity = "";
         long count = 0;
-        long cycleStartedAtCount = 0;
+        NodeExplorer.GestureBudget gestures = new NodeExplorer.GestureBudget();
+        long cycleStartedAtProgress = 0;
         int explorationCycle = 1;
-        int consecutiveNoProgressCycles = 0;
+        int noProgressCycles = 0;
         boolean cycleHadHierarchyExecution = false;
         String finishState = "completed";
         log("started", config, count);
-        while (withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) {
+        try {
+        while (!input.screenOffObserved && withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) {
+            NodeExplorer currentLaunch = explorerAfterLaunch(explorer, recovery, observedLaunch);
+            if (currentLaunch != explorer) {
+                explorer = currentLaunch;
+                observedLaunch = recovery.launchGeneration;
+                initialSettleUntil = System.currentTimeMillis() + 8000L;
+                cycleStartedAtProgress = recovery.confirmedProgress;
+                cycleHadHierarchyExecution = false;
+            }
+            long nextActivityCheck = guard.nextActivity;
             String decision = guard.check();
+            if (guard.nextActivity != nextActivityCheck && decision == null)
+                specialHandler.observeAdForeground(guard.activity);
             emitCoordinateOutcome(explorer, fallbackController, renderContextQuarantine,
                     coordinateEvidence.observeActivity(guard.activity, CoordinateActionEvidence.elapsedRealtimeMillis()));
             if (decision != null) {
+                explorer.interruptNavigation();
                 if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                 Thread.sleep(config.throttleMillis); continue;
             }
@@ -78,70 +112,110 @@ public final class Main {
             if (activePingPong != null && activePingPong.softRefresh) {
                 explorer = softGenerationRefresh(explorer, guard.activity, explorationCycle, count, generationPingPongGuard.isConfirmed());
                 explorationCycle++;
-                cycleStartedAtCount = count;
+                cycleStartedAtProgress = recovery.confirmedProgress;
                 cycleHadHierarchyExecution = false;
                 specialHandler = SpecialHandler.succeeding(specialHandler, config, input);
                 continue;
             }
             decision = specialHandler.preflight(guard.activity);
             if (decision != null) {
-                if (decision.startsWith("stop:")) specialHandler.relaunchTarget(guard.activity, "special", "special|preflight", decision.substring(5));
+                explorer.interruptNavigation();
+                if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                 Thread.sleep(config.throttleMillis); continue;
             }
-            String handoff = handoffRecovery(guard.activity, handoffQuietActivity, System.currentTimeMillis(), handoffQuietUntil);
-            if ("wait".equals(handoff)) {
-                Thread.sleep(config.throttleMillis);
-                continue;
-            }
-            if ("back".equals(handoff)) {
-                handoffQuietActivity = guard.activity;
-                handoffQuietUntil = System.currentTimeMillis() + 60_000L;
-                input.key("KEYCODE_BACK");
-                Thread.sleep(config.throttleMillis);
-                continue;
-            }
+            String observedHierarchy = "";
             NodeExplorer.ActResult explorationResult;
             try {
-                NodeExplorer.Observation observation = explorer.observe(guard.activity);
+                long acquisitionStarted = System.nanoTime();
+                NodeExplorer.Observation observation;
+                try {
+                    observation = explorer.observe(guard.activity, end, stop);
+                } finally {
+                    long elapsedMillis = (System.nanoTime() - acquisitionStarted) / 1_000_000L;
+                    if (elapsedMillis > 10_000L && guard.activity != null && guard.activity.startsWith(config.packageName + "/")) {
+                        explorer.emit("slow_observation", guard.activity, ",\"elapsedMillis\":" + elapsedMillis);
+                    }
+                }
                 if (observation == null) {
+                    if (!withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) break;
                     Thread.sleep(config.throttleMillis);
                     continue;
                 }
                 if (!withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) break;
+                observedHierarchy = observation.hierarchy;
+                specialHandler.observeAdForeground(observation.activity);
                 emitCoordinateOutcome(explorer, fallbackController, renderContextQuarantine,
                         coordinateEvidence.observeHierarchy(observation.activity, observation.hierarchy,
                                 CoordinateActionEvidence.elapsedRealtimeMillis()));
+                input.exclusions.update(config,observation.activity,observation.hierarchy);
+                String handoff = handoffRecovery(observation.activity, observedHierarchy, handoffQuietActivity, System.currentTimeMillis(), handoffQuietUntil);
+                if (!handoff.isEmpty()) {
+                    explorer.interruptNavigation();
+                    if ("back".equals(handoff)) {
+                        handoffQuietActivity = observation.activity;
+                        handoffQuietUntil = System.currentTimeMillis() + 60_000L;
+                        input.key("KEYCODE_BACK");
+                    }
+                    Thread.sleep(config.throttleMillis);
+                    continue;
+                }
                 decision = specialHandler.handle(observation.activity, observation.hierarchy);
                 if (decision != null) {
+                    explorer.interruptNavigation();
                     hierarchyFailurePolicy.reset();
-                    if (decision.startsWith("stop:")) specialHandler.relaunchTarget(observation.activity, "special", "special|handle", decision.substring(5));
+                    if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                     Thread.sleep(config.throttleMillis); continue;
                 }
-                explorationResult = explorer.act(observation.activity, specialHandler.paywallContext, observation.hierarchy);
+                explorer.observedTaskRoots = recovery.taskRoots;
+                explorationResult = explorer.act(observation.activity, specialHandler.paywallContext, observation.hierarchy, initialSettleUntil, true, gestures, count);
+                recovery.observeProgress(explorer.confirmedProgressVersion());
+                if (!isEntryActivity(observation.activity, config.packageName) || explorationResult == NodeExplorer.ActResult.EXECUTED)
+                    recovery.leaveEntry();
+                specialHandler.observeAfterExhaustionBack(explorer.observedSemanticId, explorationResult == NodeExplorer.ActResult.EXECUTED);
+                if (explorationResult == NodeExplorer.ActResult.EXECUTED && explorer.previousAction != null
+                        && "back".equals(explorer.previousAction.type))
+                    specialHandler.noteExhaustionBack(observation.activity, explorer.observedSemanticId);
                 if (explorationResult != NodeExplorer.ActResult.OBSERVATION_ERROR) hierarchyFailurePolicy.reset();
+            } catch (Guard.BridgeDisconnected disconnected) {
+                finishState = Guard.BRIDGE_DISCONNECTED;
+                break;
             } catch (Exception error) {
+                if (!withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) break;
                 explorer.emit("hierarchy_fallback", guard.activity, ",\"error\":\"" + Guard.escape(String.valueOf(error.getMessage())) + "\"");
                 explorationResult = NodeExplorer.ActResult.OBSERVATION_ERROR;
             }
+            if (explorationResult == NodeExplorer.ActResult.TARGET_WINDOW_UNAVAILABLE) {
+                finishState = "target_window_unavailable";
+                break;
+            }
+            if (explorationResult == NodeExplorer.ActResult.EXHAUSTED || explorationResult == NodeExplorer.ActResult.OBSERVATION_ERROR ||
+                    explorationResult == NodeExplorer.ActResult.ERROR) explorer.interruptNavigation();
             if (explorationResult == NodeExplorer.ActResult.OBSERVATION_ERROR) {
-                boolean knownAd = AdScenePolicy.isKnownActivity(guard.activity);
+                long retryMillis = config.throttleMillis;
+                boolean knownAd = config.packageName.equals(SpecialHandler.activityPackage(guard.activity)) && AdScenePolicy.isKnownActivity(guard.activity);
                 explorer.emit("coordinate_fallback_suppressed", guard.activity,
                         ",\"reason\":\"hierarchy_unavailable\",\"knownAdActivity\":" + knownAd +
                         ",\"renderSignal\":\"none\"");
                 if (knownAd) {
-                    specialHandler.handle(guard.activity, "");
+                    decision = specialHandler.handle(guard.activity, "");
+                    if (decision != null && decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                 } else {
-                    HierarchyFailurePolicy.Decision recovery = hierarchyFailurePolicy.fail(guard.activity);
+                    HierarchyFailurePolicy.Action action = hierarchyFailurePolicy.fail(input, config.packageName, guard.activity,
+                            recovery.isTaskRoot(guard.activity, explorer.observedSemanticId));
+                    if (!withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) break;
                     explorer.emit("hierarchy_failure_recovery", guard.activity,
-                            ",\"attempt\":" + recovery.attempt + ",\"action\":\"" + recovery.action.name().toLowerCase(Locale.ROOT) + "\"");
-                    if (recovery.action == HierarchyFailurePolicy.Action.BACK) {
+                            ",\"attempt\":" + hierarchyFailurePolicy.attempts() + ",\"action\":\"" + action.name().toLowerCase(Locale.ROOT) + "\"");
+                    if (action == HierarchyFailurePolicy.Action.STOP) { finishState = "hierarchy_fallback_exhausted"; break; }
+                    if (action == HierarchyFailurePolicy.Action.BACK) {
                         input.key("KEYCODE_BACK");
                         count++;
-                    } else if (recovery.action == HierarchyFailurePolicy.Action.RELAUNCH) {
-                        specialHandler.relaunchTarget(guard.activity, "hierarchy", "hierarchy|unavailable", "hierarchy_unavailable");
+                    } else if (action == HierarchyFailurePolicy.Action.RELAUNCH) {
+                        decision = specialHandler.relaunchTarget(guard.activity, "hierarchy", "hierarchy|unavailable", "hierarchy_unavailable");
+                        if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                     }
+                    retryMillis = Math.max(retryMillis, hierarchyFailurePolicy.retryMillis());
                 }
-                Thread.sleep(config.throttleMillis);
+                Thread.sleep(Math.min(retryMillis, Math.max(0L, end - System.currentTimeMillis())));
                 continue;
             }
             if (explorationResult == NodeExplorer.ActResult.EXHAUSTED) {
@@ -156,14 +230,14 @@ public final class Main {
                         && RenderSceneProbe.isUnityHost(guard.activity)
                         && explorer.canReleaseContinuousRenderExhaustion();
                 if (unityContinuousExhaustion) {
-                    NodeExplorer.UnityExhaustionRecovery recovery = explorer.recoverContinuousRenderExhaustion();
-                    if (recovery == NodeExplorer.UnityExhaustionRecovery.RELEASE) {
+                    NodeExplorer.UnityExhaustionRecovery renderRecovery = explorer.recoverContinuousRenderExhaustion();
+                    if (renderRecovery == NodeExplorer.UnityExhaustionRecovery.RELEASE) {
                         explorer.emit("unity_cycle_released", guard.activity,
                                 ",\"reason\":\"hierarchy_exhausted_continuous\",\"renderFallbackMode\":\"continuous\"");
                         Thread.sleep(config.throttleMillis);
                         continue;
                     }
-                    if (recovery == NodeExplorer.UnityExhaustionRecovery.BACK) {
+                    if (renderRecovery == NodeExplorer.UnityExhaustionRecovery.BACK) {
                         input.key("KEYCODE_BACK");
                         fallbackController.reset();
                         explorer.emit("unity_cycle_recovered", guard.activity,
@@ -186,62 +260,61 @@ public final class Main {
                     Thread.sleep(waitMillis);
                     continue;
                 }
-                if (isEntryActivity(guard.activity, config.packageName) && count == cycleStartedAtCount) {
-                    long now = System.currentTimeMillis();
-                    if (!guard.activity.equals(entryHoldActivity)) {
-                        entryHoldActivity = guard.activity;
-                        entryHoldUntil = now + ENTRY_HOLD_MILLIS;
-                    }
-                    if (now < entryHoldUntil) {
-                        explorer.emit("entry_wait", guard.activity, ",\"remainingMillis\":" + (entryHoldUntil - now));
+                long entryRemaining = isEntryActivity(guard.activity, config.packageName)
+                        ? recovery.entryWaitRemaining(exhaustedAt) : -1L;
+                if (entryRemaining >= 0L) {
+                    if (entryRemaining > 0L) {
+                        explorer.emit("entry_wait", guard.activity, ",\"remainingMillis\":" + entryRemaining +
+                                ",\"launchGeneration\":" + recovery.launchGeneration);
                         Thread.sleep(config.throttleMillis);
                         continue;
                     }
-                    if (now >= end || stop.exists()) break;
-                    entryHoldUntil = now + ENTRY_HOLD_MILLIS;
-                    specialHandler.relaunchTarget(guard.activity, "exploration", "entry-idle", "entry_activity_idle");
+                    if (!withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) break;
+                    decision = specialHandler.relaunchTarget(guard.activity, "exploration", "entry-idle", "entry_activity_idle");
+                    if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                     explorationCycle++;
-                    cycleStartedAtCount = count;
-                    cycleHadHierarchyExecution = false;
-                    consecutiveNoProgressCycles = 0;
                     specialHandler = SpecialHandler.succeeding(specialHandler, config, input);
-                    NodeExplorer nextExplorer = new NodeExplorer(config, input);
-                    nextExplorer.inheritRecoveryHistory(explorer);
-                    explorer = nextExplorer;
-                    initialSettleUntil = now + 8000L;
                     explorer.emit("exploration_cycle_restarted", guard.activity,
                             ",\"cycle\":" + explorationCycle + ",\"events\":" + count +
-                            ",\"consecutiveNoProgressCycles\":0,\"historyMode\":\"entry\"");
+                            ",\"coldStartsWithoutProgress\":" + recovery.coldStartsWithoutProgress + ",\"historyMode\":\"entry\"");
                     continue;
                 }
-                boolean madeProgress = count > cycleStartedAtCount;
-                consecutiveNoProgressCycles = madeProgress ? 0 : consecutiveNoProgressCycles + 1;
-                long restartDelay = exhaustedRestartDelayMillis(consecutiveNoProgressCycles, config.throttleMillis);
+                boolean madeProgress = recovery.confirmedProgress > cycleStartedAtProgress;
+                noProgressCycles = madeProgress ? 0 : noProgressCycles + 1;
+                long restartDelay = exhaustedRestartDelayMillis(noProgressCycles, config.throttleMillis);
                 boolean pingPongConfirmed = generationPingPongGuard.isConfirmed();
                 boolean hardRecovery = pingPong.hardRecovery ||
                         pingPongConfirmed && generationPingPongGuard.shouldHardRecovery(exhaustedAt);
+                boolean taskRoot = recovery.isTaskRoot(guard.activity, explorer.observedSemanticId);
+                boolean knownFrontier = explorer.hasKnownFrontier();
                 explorer.emit("exploration_cycle_exhausted", guard.activity,
                         ",\"cycle\":" + explorationCycle + ",\"events\":" + count +
                         ",\"madeProgress\":" + madeProgress + ",\"restartDelayMillis\":" + restartDelay +
+                        ",\"confirmedProgress\":" + recovery.confirmedProgress + ",\"verifiedTaskRoot\":" + taskRoot +
+                        ",\"knownFrontier\":" + knownFrontier +
                         ",\"pingPongConfirmed\":" + pingPongConfirmed + ",\"hardRecovery\":" + hardRecovery);
+                String terminal = recovery.rootExhaustionState(taskRoot, knownFrontier);
+                if (!terminal.isEmpty()) { finishState = terminal; break; }
                 if (pingPongConfirmed && !hardRecovery) {
                     Thread.sleep(Math.min(restartDelay, (long)config.throttleMillis));
                     explorer = softGenerationRefresh(explorer, guard.activity, explorationCycle, count, true);
                     explorationCycle++;
-                    cycleStartedAtCount = count;
+                    cycleStartedAtProgress = recovery.confirmedProgress;
                     cycleHadHierarchyExecution = false;
                     specialHandler = SpecialHandler.succeeding(specialHandler, config, input);
                     continue;
                 }
                 if (System.currentTimeMillis() + restartDelay >= end || stop.exists()) break;
                 Thread.sleep(restartDelay);
-                boolean recoveryGeneration = hardRecovery || consecutiveNoProgressCycles >= 2;
+                if (!withinExecutionBudget(System.currentTimeMillis(), end, stop.exists())) break;
+                boolean recoveryGeneration = hardRecovery || taskRoot || noProgressCycles >= 2;
                 boolean exhaustionLeftByBack = false;
-                if ("relaunch".equals(cycleExhaustionAction(recoveryGeneration))) {
-                    String relaunchReason = hardRecovery ? "pingpong_confirmed_stall" : "consecutive_no_progress_cycles";
-                    specialHandler.relaunchTarget(guard.activity, "exploration", "cycle-no-progress", relaunchReason);
+                if (recoveryGeneration) {
+                    String relaunchReason = taskRoot ? "root_frontier_unreachable"
+                            : hardRecovery ? "pingpong_confirmed_stall" : "consecutive_no_progress_cycles";
+                    decision = specialHandler.relaunchTarget(guard.activity, "exploration", "cycle-no-progress", relaunchReason);
+                    if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                     renderContextQuarantine.clearOnHardRecovery();
-                    consecutiveNoProgressCycles = 0;
                 } else {
                     exhaustionLeftByBack = true;
                     input.key("KEYCODE_BACK");
@@ -249,31 +322,39 @@ public final class Main {
                     input.wakeAndDismissKeyguard();
                 }
                 explorationCycle++;
-                cycleStartedAtCount = count;
+                cycleStartedAtProgress = recovery.confirmedProgress;
                 cycleHadHierarchyExecution = false;
                 specialHandler = SpecialHandler.succeeding(specialHandler, config, input);
-                if (exhaustionLeftByBack) specialHandler.noteExhaustionBack(guard.activity);
-                NodeExplorer nextExplorer = new NodeExplorer(config, input);
-                if (recoveryGeneration) nextExplorer.inheritRecoveryHistory(explorer);
-                else nextExplorer.inheritHistory(explorer);
-                explorer = nextExplorer;
-                initialSettleUntil = System.currentTimeMillis() + 8000L;
+                if (exhaustionLeftByBack) specialHandler.noteExhaustionBack(guard.activity, explorer.observedSemanticId);
+                if (exhaustionLeftByBack) {
+                    NodeExplorer nextExplorer = new NodeExplorer(config, input);
+                    nextExplorer.inheritHistory(explorer);
+                    explorer = nextExplorer;
+                    initialSettleUntil = 0L;
+                }
                 explorer.emit("exploration_cycle_restarted", guard.activity,
                         ",\"cycle\":" + explorationCycle + ",\"events\":" + count +
-                        ",\"consecutiveNoProgressCycles\":" + consecutiveNoProgressCycles +
+                        ",\"consecutiveNoProgressCycles\":" + noProgressCycles +
                         ",\"historyMode\":\"" + (recoveryGeneration ? "recovery" : "inherit") + "\"" +
                         (hardRecovery ? ",\"reason\":\"pingpong_confirmed_stall\"" : ""));
                 continue;
             }
             if (explorationResult == NodeExplorer.ActResult.ERROR) {
                 RenderSceneProbe.Signal renderSignal = explorer.renderSignal();
+                SafeTouchRegion safeTouchRegion = input.safeTouchRegion(observedHierarchy);
+                if (safeTouchRegion == null) {
+                    explorer.emit("coordinate_fallback_suppressed", guard.activity, ",\"reason\":\"display_geometry_unavailable\"");
+                    Thread.sleep(config.throttleMillis);
+                    continue;
+                }
                 CoordinateFallbackController.Attempt fallback = fallbackController.begin(renderSignal);
                 explorer.emit("fallback_action", guard.activity,
                         ",\"attempt\":" + fallback.number + ",\"limit\":" + CoordinateFallbackController.MAX_BOUNDED_ATTEMPTS +
                         ",\"renderSignal\":\"" + renderSignal.wireName + "\",\"renderFallbackMode\":\"" + fallbackController.mode().wireName() +
                         "\",\"continuousRender\":" + fallback.continuous + ",\"feedbackDowngraded\":" + fallback.downgraded);
                 if (!fallback.allowed) {
-                    specialHandler.relaunchTarget(guard.activity, "hierarchy", "hierarchy|fallback", "fallback_attempts_exhausted");
+                    decision = specialHandler.relaunchTarget(guard.activity, "hierarchy", "hierarchy|fallback", "fallback_attempts_exhausted");
+                    if (decision.startsWith("stop:")) { finishState = decision.substring(5); break; }
                     NodeExplorer nextExplorer = new NodeExplorer(config, input);
                     nextExplorer.inheritHistory(explorer);
                     explorer = nextExplorer;
@@ -302,6 +383,22 @@ public final class Main {
                         !renderContextQuarantine.allowsSwipe(renderContextKey, coordinateElapsed)) {
                     gesture = new CoordinateFallbackController.Gesture(CoordinateFallbackController.GestureType.BACK);
                 }
+                if (gesture.type!=CoordinateFallbackController.GestureType.BACK) {
+                    int[] points=gesture.coordinates;
+                    int endX=points.length==2?points[0]:points[2], endY=points.length==2?points[1]:points[3];
+                    try {
+                        input.confirmTouch(guard.activity, observedHierarchy, null, points[0],points[1],endX,endY);
+                    } catch (ShellInput.TouchChanged changed) {
+                        explorer.emit("coordinate_fallback_suppressed", guard.activity, ",\"reason\":\"window_touch_unconfirmed\"");
+                        Thread.sleep(config.throttleMillis);
+                        continue;
+                    }
+                    if (input.exclusions.blocks(points[0],points[1],endX,endY)) {
+                        explorer.emit("coordinate_fallback_suppressed",guard.activity,",\"reason\":\"blocked_control\"");
+                        Thread.sleep(config.throttleMillis);
+                        continue;
+                    }
+                }
                 long coordinateStartedAt = coordinateElapsed;
                 if (gesture.type == CoordinateFallbackController.GestureType.TAP) {
                     input.tap(gesture.coordinates[0], gesture.coordinates[1]);
@@ -313,6 +410,7 @@ public final class Main {
                             fallbackController.mode(), coordinateStartedAt));
                 } else {
                     input.key("KEYCODE_BACK");
+                    explorer.emit("fallback_back", guard.activity, ",\"renderSignal\":\"" + renderSignal.wireName + "\"");
                 }
                 count++;
             } else if (explorationResult == NodeExplorer.ActResult.EXECUTED) {
@@ -324,8 +422,11 @@ public final class Main {
             }
             Thread.sleep(config.throttleMillis);
         }
+        } catch (ShellInput.ScreenOff stopped) {
+            finishState = "screen_off";
+        }
         emit(explorer, coordinateEvidence.finish(guard.activity, CoordinateActionEvidence.elapsedRealtimeMillis()));
-        log(stop.exists() ? "stopped" : finishState, config, count);
+        log(input.screenOffObserved ? "screen_off" : (stop.exists() ? "stopped" : finishState), config, count);
     }
 
     private static void emit(NodeExplorer explorer, CoordinateActionEvidence.Event event) {
@@ -402,20 +503,34 @@ public final class Main {
         return !stopRequested && nowMillis < deadlineMillis;
     }
 
-    private static final long ENTRY_HOLD_MILLIS = 30_000L;
-
-    static boolean isHandoffActivity(String activity) {
+    static boolean systemHandoff(String activity) {
+        String pkg = SpecialHandler.activityPackage(activity);
         String name = SafetyActionPolicy.activitySimpleName(activity);
-        return name.contains("share") || name.contains("chooser") || name.contains("resolver") || name.contains("sendintent");
+        return ("android".equals(pkg) || "com.android.intentresolver".equals(pkg) || "com.google.android.intentresolver".equals(pkg))
+                && ("chooseractivity".equals(name) || "resolveractivity".equals(name));
     }
 
-    /** A cycle that already made progress only leaves the page. Relaunch is for a stalled cycle. */
-    static String cycleExhaustionAction(boolean recoveryGeneration) {
-        return recoveryGeneration ? "relaunch" : "back";
+    static boolean isHandoffActivity(String activity, String xml) {
+        if (systemHandoff(activity)) return true;
+        String name = SafetyActionPolicy.activitySimpleName(activity);
+        if (!(name.endsWith("shareactivity") || name.endsWith("sharesheetactivity") || name.endsWith("chooseractivity")
+                || name.endsWith("resolveractivity") || name.endsWith("sendintentactivity"))) return false;
+        String pkg = SpecialHandler.activityPackage(activity);
+        Matcher tags = NodeExplorer.NODE_TAG.matcher(InteractiveWindows.forInput(xml));
+        while (tags.find()) {
+            if (tags.group().startsWith("</")) continue;
+            Map<String,String> attrs = NodeExplorer.Node.attributes(tags.group());
+            if (!pkg.equals(attrs.get("package")) || "false".equals(attrs.get("visible-to-user"))) continue;
+            for (String field : new String[]{"text","content-desc"}) {
+                String label = attrs.getOrDefault(field,"").trim().toLowerCase(Locale.ROOT);
+                if (HANDOFF_LABELS.contains(label)) return true;
+            }
+        }
+        return false;
     }
 
-    static String handoffRecovery(String activity, String quietActivity, long now, long quietUntil) {
-        if (!isHandoffActivity(activity)) return "";
+    static String handoffRecovery(String activity, String xml, String quietActivity, long now, long quietUntil) {
+        if (!isHandoffActivity(activity, xml)) return "";
         if (activity.equals(quietActivity) && now < quietUntil) return "wait";
         return "back";
     }
@@ -428,7 +543,32 @@ public final class Main {
                 || name.contains("loading") || name.contains("routing");
     }
 
-    static void longRunSelfTest() {
+    static void longRunSelfTest() throws Exception {
+        verifyRecoveryBudget();
+        SpecialHandler exhausted = new SpecialHandler(null, null);
+        exhausted.noteExhaustionBack("activity", "first");
+        exhausted.observeAfterExhaustionBack("first", false);
+        if (!exhausted.exhaustionBackPending) throw new AssertionError("a stationary page lost its pending return");
+        exhausted.observeAfterExhaustionBack("second", false);
+        if (exhausted.exhaustionBackPending) throw new AssertionError("a new page kept a previous return");
+        String controller = "com.android.permissioncontroller";
+        String grant = controller + "/.permission.ui.GrantPermissionsActivity";
+        String details = "com.miui.securitycenter/com.miui.appmanager.ApplicationsDetailsActivity";
+        if (!"external_package".equals(SpecialHandler.classifyEvidence("test.target", details, "Permissions App info Allow notifications")))
+            throw new AssertionError("a controller's application-details page was classified as a permission request");
+        if (!"permission".equals(SpecialHandler.classifyEvidence("test.target", grant, "")) ||
+                !"permission".equals(SpecialHandler.classifyEvidence("test.target", controller + "/.Dialog",
+                        ":id/permission_allow_foreground_only_button :id/permission_deny_button")))
+            throw new AssertionError("a runtime permission request lost its handling");
+        String button = "<node enabled=\"true\" clickable=\"true\" bounds=\"[0,0][150,100]\" ";
+        NodeExplorer.Node deny = NodeExplorer.Node.parse(button + "text=\"Don't allow\"/>");
+        NodeExplorer.Node denyChinese = NodeExplorer.Node.parse(button + "text=\"不允许\"/>");
+        NodeExplorer.Node allow = NodeExplorer.Node.parse(button + "text=\"允许\"/>");
+        NodeExplorer.Node localized = NodeExplorer.Node.parse(button + "text=\"Autoriser\" resource-id=\"android:id/permission_allow_button\"/>");
+        if (SpecialHandler.findPermissionAllow(Arrays.asList(deny, denyChinese)) != null ||
+                SpecialHandler.findPermissionAllow(Arrays.asList(deny, denyChinese, allow)) != allow ||
+                SpecialHandler.findPermissionAllow(Arrays.asList(allow, localized)) != localized)
+            throw new AssertionError("permission choice must match explicit grants across languages");
         if (!isEntryActivity("com.example/.RoutingActivity", "com.example")
                 || !isEntryActivity("com.example/.SplashActivity", "com.example")
                 || !isEntryActivity("com.example/.LaunchActivity", "com.example"))
@@ -507,18 +647,18 @@ public final class Main {
                 || SpecialHandler.coldStartAfterExhaustionBack(false, true)
                 || SpecialHandler.coldStartAfterExhaustionBack(true, false))
             throw new AssertionError("leaving an exhausted page for the launcher resumed the same task");
-        if (!isHandoffActivity("com.example/.ShareActivity")
-                || !isHandoffActivity("android/com.android.internal.app.ChooserActivity")
-                || isHandoffActivity("com.example/.MainActivity")
-                || isHandoffActivity("com.example.share/.MainActivity")
-                || isHandoffActivity("com.example/com.google.android.gms.ads.AdActivity"))
+        String shareSheet = "<node package=\"com.example\" visible-to-user=\"true\" text=\"Share with\"/>";
+        if (!isHandoffActivity("com.example/.ShareActivity", shareSheet)
+                || !isHandoffActivity("android/com.android.internal.app.ChooserActivity", "")
+                || isHandoffActivity("com.example/.SharedPreferencesEditorActivity", shareSheet)
+                || isHandoffActivity("com.example/.ShareActivity", shareSheet.replace("true","false"))
+                || isHandoffActivity("com.example.share/.MainActivity", shareSheet)
+                || isHandoffActivity("com.example/com.google.android.gms.ads.AdActivity", shareSheet))
             throw new AssertionError("handoff recognition leaked onto ordinary or ad playback pages");
-        if (!"back".equals(cycleExhaustionAction(false)) || !"relaunch".equals(cycleExhaustionAction(true)))
-            throw new AssertionError("a cycle that made progress relaunched the same task");
-        if (!"back".equals(handoffRecovery("com.example/.ChooserActivityLauncher", "", 1_000L, 0L))
-                || !"back".equals(handoffRecovery("com.example/.ShareActivity", "", 1_000L, 0L))
-                || !"wait".equals(handoffRecovery("com.example/.ShareActivity", "com.example/.ShareActivity", 1_010L, 61_000L))
-                || !"back".equals(handoffRecovery("com.example/.ShareActivity", "com.example/.ShareActivity", 62_000L, 61_000L)))
+        if (!"".equals(handoffRecovery("com.example/.ChooserActivityLauncher", "", "", 1_000L, 0L))
+                || !"back".equals(handoffRecovery("com.example/.ShareActivity", shareSheet, "", 1_000L, 0L))
+                || !"wait".equals(handoffRecovery("com.example/.ShareActivity", shareSheet, "com.example/.ShareActivity", 1_010L, 61_000L))
+                || !"back".equals(handoffRecovery("com.example/.ShareActivity", shareSheet, "com.example/.ShareActivity", 62_000L, 61_000L)))
             throw new AssertionError("handoff cooldown bounced or relaunched");
         AdaptiveScheduler scheduler = new AdaptiveScheduler(1);
         NodeExplorer.Node node = NodeExplorer.Node.parse("<node text=\"Refresh\" class=\"android.widget.ImageView\" resource-id=\"com.example:id/refresh\" enabled=\"true\" visible-to-user=\"true\" password=\"false\" clickable=\"true\" bounds=\"[0,0][10,10]\" />");
@@ -575,7 +715,97 @@ public final class Main {
             throw new AssertionError("ad recovery state was not reset after relaunch");
     }
 
+    private static NodeExplorer explorerAfterLaunch(NodeExplorer previous, ExplorationRecovery recovery, int observedLaunch) {
+        if (observedLaunch == recovery.launchGeneration) return previous;
+        NodeExplorer next = new NodeExplorer(previous.config, previous.input);
+        next.inheritRecoveryHistory(previous);
+        next.emit("cold_start_budget_refreshed", "", ",\"launchGeneration\":" + recovery.launchGeneration
+                + ",\"coldStartsWithoutProgress\":" + recovery.coldStartsWithoutProgress
+                + ",\"confirmedProgress\":" + recovery.confirmedProgress);
+        return next;
+    }
+
+    private static void verifyRecoveryBudget() throws Exception {
+        Config config = new Config();
+        config.packageName = "sample.target";
+        String root = "sample.target/.Main";
+        String entry = "sample.target/.Splash";
+        String launcher = "com.android.launcher3/.Launcher";
+        int[] coldStarts = {0};
+        ShellInput input = new ShellInput() {
+            @Override void wakeAndDismissKeyguard() {}
+            @Override void run(String... command) {
+                if (!Arrays.equals(command, new String[]{"am", "force-stop", config.packageName}))
+                    throw new AssertionError("unexpected recovery command: " + Arrays.toString(command));
+                coldStarts[0]++;
+            }
+            @Override String launchApp(String target, boolean resetTask) { return entry; }
+        };
+        SpecialHandler handler = new SpecialHandler(config, input);
+        ExplorationRecovery recovery = handler.recovery;
+        if (recovery.entryWaitRemaining(1_000L) != 30_000L || recovery.entryWaitRemaining(20_000L) != 11_000L)
+            throw new AssertionError("polling extended the same launch's entry wait");
+        recovery.leaveEntry();
+        if (recovery.entryWaitRemaining(100_000L) >= 0L)
+            throw new AssertionError("ordinary navigation reopened the launch wait");
+
+        NodeExplorer explorer = new NodeExplorer(config, input);
+        NodeExplorer.Action tap = new NodeExplorer.Action("tap", null, "", "", "test-control");
+        int observedLaunch = recovery.launchGeneration;
+        for (int i = 0; i < AdaptiveScheduler.MAX_DIRECT_ATTEMPTS_PER_ACTIVITY; i++)
+            explorer.scheduler.recordExecuted(root, tap);
+        explorer.blockedEdges.add("blocked-edge");
+        if (explorer.scheduler.eligible(root, tap)) throw new AssertionError("expected exhausted direct action");
+        handler.noteExhaustionBack(root, "semantic-root");
+        handler = SpecialHandler.succeeding(handler, config, input);
+        if (!"skip".equals(handler.preflight(launcher)) || coldStarts[0] != 1 ||
+                !recovery.isTaskRoot(root, "semantic-root") || recovery.isTaskRoot(root, "detail"))
+            throw new AssertionError("exhaustion BACK did not verify its source root on launcher landing");
+        if (recovery.entryWaitRemaining(100_000L) != 30_000L || recovery.entryWaitRemaining(130_000L) != 0L)
+            throw new AssertionError("the recovered launch did not get its full wait");
+        explorer = explorerAfterLaunch(explorer, recovery, observedLaunch);
+        observedLaunch = recovery.launchGeneration;
+        if (!explorer.scheduler.eligible(root, tap) || !explorer.blockedEdges.contains("blocked-edge"))
+            throw new AssertionError("launcher recovery did not renew ordinary attempts and retain blocked edges");
+        explorer.scheduler.recordExecuted(root, tap);
+        if (explorerAfterLaunch(explorer, recovery, observedLaunch) != explorer || explorer.scheduler.attempts(root, tap) != 1)
+            throw new AssertionError("launcher recovery renewed attempts twice");
+        if (!"skip".equals(handler.relaunchTarget(entry, "exploration", "entry-idle", "entry_activity_idle")) ||
+                recovery.entryWaitRemaining(132_000L) != 30_000L)
+            throw new AssertionError("two launches of the same entry shared a deadline");
+        explorer = explorerAfterLaunch(explorer, recovery, observedLaunch);
+        if (explorer.scheduler.attempts(root, tap) != 0 || explorerAfterLaunch(explorer, recovery, recovery.launchGeneration) != explorer)
+            throw new AssertionError("explicit entry relaunch did not renew attempts exactly once");
+
+        // Mix launcher callbacks and idle entry requests as in the terminal no-action run.
+        for (int i = 2; i < 55; i++) {
+            handler = SpecialHandler.succeeding(handler, config, input);
+            handler.preflight(root);
+            recovery.observeProgress(0);
+            String decision;
+            if (i % 3 == 0) {
+                decision = handler.relaunchTarget(entry, "exploration", "entry-idle", "entry_activity_idle");
+            } else {
+                handler.noteExhaustionBack(root, "semantic-root");
+                decision = handler.preflight(launcher);
+            }
+            if (!("stop:" + ExplorationRecovery.STALLED).equals(decision))
+                throw new AssertionError("an empty recovery generation reopened the cold-start budget");
+        }
+        if (coldStarts[0] != 2 || !ExplorationRecovery.STALLED.equals(recovery.rootExhaustionState(true, false)))
+            throw new AssertionError("empty exploration continued or reported verified coverage");
+        recovery.observeProgress(1);
+        if (!"graph_exhausted".equals(recovery.rootExhaustionState(true, false)) ||
+                !recovery.rootExhaustionState(true, true).isEmpty() || !recovery.rootExhaustionState(false, false).isEmpty())
+            throw new AssertionError("local exhaustion concealed another frontier");
+        handler.relaunchTarget(root, "exploration", "cycle-stall", "root_frontier_unreachable");
+        recovery.observeProgress(1);
+        if (coldStarts[0] != 3 || recovery.coldStartsWithoutProgress != 1)
+            throw new AssertionError("only fresh evidence should renew the cold-start budget");
+    }
+
     private static void log(String state, Config config, long count) {
-        System.out.println("{\"state\":\""+state+"\",\"requestId\":\""+Guard.escape(config.requestId)+"\",\"package\":\""+config.packageName+"\",\"seed\":"+config.seed+",\"events\":"+count+",\"time\":"+System.currentTimeMillis()+"}");
+        String frontier = "graph_exhausted".equals(state) ? ",\"frontierVerified\":true" : "";
+        System.out.println("{\"state\":\""+state+"\",\"windowRecoveryVersion\":1,\"navigationVersion\":1,\"requestId\":\""+Guard.escape(config.requestId)+"\",\"package\":\""+config.packageName+"\",\"seed\":"+config.seed+",\"events\":"+count+frontier+",\"time\":"+System.currentTimeMillis()+"}");
     }
 }

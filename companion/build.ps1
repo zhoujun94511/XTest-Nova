@@ -14,15 +14,15 @@ $ErrorActionPreference='Stop'
 $toolchain=Import-PowerShellDataFile "$PSScriptRoot\\..\\tools\\build-toolchain.psd1"
 $platform=Get-Item "$AndroidHome\\platforms\\$($toolchain.AndroidPlatform)" -ErrorAction Stop
 $tools=Get-Item "$AndroidHome\\build-tools\\$($toolchain.AndroidBuildTools)" -ErrorAction Stop
-$androidJar=Join-Path $platform.FullName 'android.jar';$aapt2=Join-Path $tools.FullName 'aapt2.exe';$d8=Join-Path $tools.FullName 'd8.bat';$zipalign=Join-Path $tools.FullName 'zipalign.exe';$signer=Join-Path $tools.FullName 'apksigner.bat'
+$androidJar=Join-Path $platform.FullName 'android.jar';$aapt2=Join-Path $tools.FullName 'aapt2.exe';$r8Jar=Join-Path $tools.FullName 'lib/d8.jar';$zipalign=Join-Path $tools.FullName 'zipalign.exe';$signer=Join-Path $tools.FullName 'apksigner.bat'
 $build="$PSScriptRoot\\build";$classes="$build\\classes";$dex="$build\\dex";Remove-Item -LiteralPath $classes,$dex -Recurse -Force -ErrorAction SilentlyContinue;New-Item -ItemType Directory -Force $classes,$dex,$OutputDir|Out-Null
 $src=Get-ChildItem "$PSScriptRoot\\app\\src\\main\\java" -Recurse -Filter *.java|ForEach-Object FullName
 javac --release 8 -classpath $androidJar -d $classes $src
 if($LASTEXITCODE -ne 0){throw "javac failed: $LASTEXITCODE"}
 $jar="$build\\classes.jar";jar --create --date $toolchain.ArchiveTimestamp --file $jar -C $classes .
 if($LASTEXITCODE -ne 0){throw "class jar failed: $LASTEXITCODE"}
-& $d8 --lib $androidJar --min-api 28 --output $dex $jar
-if($LASTEXITCODE -ne 0){throw "d8 failed: $LASTEXITCODE"}
+java -cp $r8Jar com.android.tools.r8.R8 --release --lib $androidJar --min-api 28 --pg-conf "$PSScriptRoot/keep-rules.pro" --output $dex $jar
+if($LASTEXITCODE -ne 0){throw "R8 failed: $LASTEXITCODE"}
 $manifest="$build\\AndroidManifest.generated.xml"
 $manifestText=Get-Content -LiteralPath "$PSScriptRoot\\app\\src\\main\\AndroidManifest.xml" -Raw
 $manifestText=$manifestText.Replace('package="com.openatx.xtest.popup"',"package=`"$PackageName`"")

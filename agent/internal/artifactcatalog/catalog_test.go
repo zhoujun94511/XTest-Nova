@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestListReturnsOnlyValidatedSessions(t *testing.T) {
@@ -24,6 +25,32 @@ func TestListReturnsOnlyValidatedSessions(t *testing.T) {
 	}
 	if len(sessions) != 1 || len(sessions[0].Files) != 1 || sessions[0].Files[0].Name != "run.json" {
 		t.Fatalf("unexpected catalog: %+v", sessions)
+	}
+}
+
+func TestListFindsNewestBeyondFiveThousand(t *testing.T) {
+	root := t.TempDir()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for index := 0; index < 5002; index++ {
+		stamp := base.Add(time.Duration(index) * time.Second)
+		pkg := "com.example.a"
+		if index == 5001 {
+			pkg = "com.example.z"
+		}
+		dir := filepath.Join(root, pkg, "Monkey", stamp.Format("20060102_150405"))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(dir, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for pkg, index := range map[string]int{"com.example.a": 5000, "": 5001} {
+		sessions, err := New(root).List(pkg, "Monkey", 1)
+		want := base.Add(time.Duration(index) * time.Second).Format("20060102_150405")
+		if err != nil || len(sessions) != 1 || sessions[0].Name != want {
+			t.Fatalf("filter=%q want=%s sessions=%+v err=%v", pkg, want, sessions, err)
+		}
 	}
 }
 

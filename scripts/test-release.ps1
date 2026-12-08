@@ -2,6 +2,8 @@ param(
     [string]$ManifestPath=(Join-Path $PSScriptRoot '..\dist\release-manifest.json'),
     [string]$ReferenceContractPath=(Join-Path $PSScriptRoot '..\docs\compliance\reference-http-contract.md'),
     [string]$AndroidHome=$env:ANDROID_HOME,
+    [string]$ExplorationBaseline,
+    [string]$ExplorationCandidate,
     [switch]$RequireCleanGit
 )
 $ErrorActionPreference='Stop'
@@ -29,6 +31,15 @@ if($actualArtifacts.Count-ne$expectedArtifacts.Count){throw "Release manifest mu
 if(@($actualArtifacts|Group-Object|Where-Object{$_.Count-ne 1}).Count){throw 'Release manifest contains duplicate artifacts'}
 $artifactDifference=@(Compare-Object -ReferenceObject $expectedArtifacts -DifferenceObject $actualArtifacts)
 if($artifactDifference.Count){throw "Release manifest artifact set mismatch: $($artifactDifference.InputObject-join', ')"}
+if($ExplorationBaseline -or $ExplorationCandidate){
+    if(!$ExplorationBaseline -or !$ExplorationCandidate){throw 'Provide both ExplorationBaseline and ExplorationCandidate'}
+    $candidate = Get-Content -LiteralPath $ExplorationCandidate -Raw | ConvertFrom-Json
+    $tested = @($manifest.artifacts | Where-Object { $_.sha256 -eq $candidate.agentSha256 })
+    if($tested.Count -ne 1){throw 'Candidate Agent digest differs from release artifacts'}
+    & (Join-Path $PSScriptRoot 'compare-release-exploration.ps1') -BaselinePath $ExplorationBaseline -CandidatePath $ExplorationCandidate -ExpectedAgentSha256 $tested[0].sha256 -ReleaseCandidate
+}else{
+    Write-Host 'Device exploration comparison not requested'
+}
 $versionSource=Get-Content -LiteralPath (Join-Path $repoRoot 'agent/internal/buildinfo/version.go') -Raw
 $versionMatch=[regex]::Match($versionSource,'const Version = "([^"]+)"')
 if(-not$versionMatch.Success-or$manifest.agentVersion-ne$versionMatch.Groups[1].Value){throw 'Release manifest Agent version does not match source'}
@@ -73,6 +84,8 @@ try {
     if(-not(Test-Path -LiteralPath (Join-Path $repoRoot 'vendor/modules.txt'))){throw 'Offline Go vendor manifest is missing'}
     $previousGoProxy=$env:GOPROXY;$previousGoFlags=$env:GOFLAGS;$previousGoCache=$env:GOCACHE
     try{$env:GOCACHE=Join-Path $repoRoot '.gocache';New-Item -ItemType Directory -Force $env:GOCACHE|Out-Null;$env:GOPROXY='off';$env:GOFLAGS='-mod=vendor';go vet ./agent/...;if($LASTEXITCODE-ne 0){throw 'offline go vet failed'};go test ./agent/...;if($LASTEXITCODE-ne 0){throw 'offline go test failed'}}finally{$env:GOPROXY=$previousGoProxy;$env:GOFLAGS=$previousGoFlags;if($null-eq$previousGoCache){Remove-Item Env:GOCACHE -ErrorAction SilentlyContinue}else{$env:GOCACHE=$previousGoCache}}
+    go run -mod=vendor ./agent/cmd/release-agent-check (Join-Path $repoRoot 'dist/xtest-nova-agent-arm64') (Join-Path $repoRoot 'dist/xtest-nova-agent-armv7')
+    if($LASTEXITCODE-ne 0){throw 'Release Agent binary verification failed'}
     $moduleFiles=@((Join-Path $repoRoot 'agent/go.mod'),(Join-Path $repoRoot 'agent/go.sum'),(Join-Path $repoRoot 'vendor/modules.txt'))
     $moduleMetadata=($moduleFiles|ForEach-Object{Get-Content -LiteralPath $_ -Raw})-join"`n"
     if($moduleMetadata-match'github\.com/shogo82148/androidbinary'){throw 'Retired androidbinary dependency returned to module metadata'}

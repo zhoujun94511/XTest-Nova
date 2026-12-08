@@ -27,18 +27,20 @@ func (a *API) measureStartupPerformance(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	a.executionMu.Lock()
-	defer a.executionMu.Unlock()
 	if a.shuttingDown {
+		a.executionMu.Unlock()
 		fail(w, http.StatusServiceUnavailable, errors.New("agent is shutting down"))
 		return
 	}
-	if state := a.runner.State(); state.Running || state.Finalizing {
+	if state := a.runnerActivity(); state.Running || state.Finalizing {
+		a.executionMu.Unlock()
 		fail(w, http.StatusConflict, errors.New("random runner session already active"))
 		return
 	}
 	if a.explorer != nil {
 		state := a.explorer.State()
 		if state.Running || state.Stopping || state.Finalizing {
+			a.executionMu.Unlock()
 			fail(w, http.StatusConflict, errors.New("exploration session already active"))
 			return
 		}
@@ -46,14 +48,17 @@ func (a *API) measureStartupPerformance(w http.ResponseWriter, r *http.Request) 
 	if a.recordReplay != nil {
 		recording, replay := a.recordReplay.RecordingState(), a.recordReplay.ReplayState()
 		if recording.Running || recording.Stopping || recording.Finalizing || replay.Running || replay.Stopping || replay.Finalizing {
+			a.executionMu.Unlock()
 			fail(w, http.StatusConflict, errors.New("record or replay session already active"))
 			return
 		}
 	}
 	if a.performance.State().Running {
+		a.executionMu.Unlock()
 		fail(w, http.StatusConflict, errors.New("continuous performance session already active"))
 		return
 	}
+	a.executionMu.Unlock()
 	report, err := a.performance.MeasureStartup(r.Context(), request)
 	if err != nil {
 		if errors.Is(err, execution.ErrOwned) {

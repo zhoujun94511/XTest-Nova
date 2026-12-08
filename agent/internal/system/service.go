@@ -97,7 +97,7 @@ type BatteryInfo struct {
 	CurrentMA   *float64 `json:"currentMa"`
 	Status      string   `json:"status,omitempty"`
 	Level       int      `json:"levelPercent"`
-	Temperature float64  `json:"temperatureC"`
+	Temperature *float64 `json:"temperatureC,omitempty"`
 	Source      string   `json:"source,omitempty"`
 }
 type IMEStatus struct {
@@ -527,29 +527,23 @@ func frameRateDelta(previous frameSample, exists bool, frames int64, now time.Ti
 
 func (s *Service) surfaceFrameRate(ctx context.Context, name string, state *frameRateState) (*float64, error) {
 	s.surfaceMu.Lock()
-	ready := s.surfaceStatsReady
-	if !ready {
-		s.surfaceStatsReady = true
-	}
-	s.surfaceMu.Unlock()
-	if !ready {
+	if !s.surfaceStatsReady {
 		if _, err := s.probe(ctx, "dumpsys", "SurfaceFlinger", "--timestats", "-clear"); err != nil {
-			s.surfaceMu.Lock()
-			s.surfaceStatsReady = false
 			s.surfaceMu.Unlock()
 			return nil, err
 		}
 		if _, err := s.probe(ctx, "dumpsys", "SurfaceFlinger", "--timestats", "-enable"); err != nil {
-			s.surfaceMu.Lock()
-			s.surfaceStatsReady = false
 			s.surfaceMu.Unlock()
 			return nil, err
 		}
+		s.surfaceStatsReady = true
+		s.surfaceMu.Unlock()
 		state.mu.Lock()
 		state.surface = map[string]frameSample{}
 		state.mu.Unlock()
 		return nil, nil
 	}
+	s.surfaceMu.Unlock()
 	out, err := s.probe(ctx, "dumpsys", "SurfaceFlinger", "--timestats", "-dump")
 	if err != nil {
 		return nil, err
@@ -563,6 +557,9 @@ func (s *Service) surfaceFrameRate(ctx context.Context, name string, state *fram
 	now := s.now()
 	state.mu.Lock()
 	previous, exists := state.surface[name]
+	if !exists && len(state.surface) >= 128 {
+		clear(state.surface)
+	}
 	state.surface[name] = frameSample{frames: frames, at: now}
 	state.mu.Unlock()
 	return frameRateDelta(previous, exists, frames, now), nil
@@ -668,11 +665,17 @@ var batteryValuePattern = regexp.MustCompile(`(?m)^\s*([\w ]+):\s*(-?\d+)\s*$`)
 func ParseBattery(output string) BatteryInfo {
 	values := map[string]int64{}
 	for _, match := range batteryValuePattern.FindAllStringSubmatch(output, -1) {
-		value, _ := strconv.ParseInt(match[2], 10, 64)
-		values[strings.ToLower(strings.TrimSpace(match[1]))] = value
+		if value, err := strconv.ParseInt(match[2], 10, 64); err == nil {
+			values[strings.ToLower(strings.TrimSpace(match[1]))] = value
+		}
 	}
 	statuses := map[int64]string{1: "unknown", 2: "charging", 3: "discharging", 4: "not_charging", 5: "full"}
-	return BatteryInfo{Status: statuses[values["status"]], Level: int(values["level"]), Temperature: float64(values["temperature"]) / 10}
+	battery := BatteryInfo{Status: statuses[values["status"]], Level: int(values["level"])}
+	if raw, ok := values["temperature"]; ok {
+		temperature := float64(raw) / 10
+		battery.Temperature = &temperature
+	}
+	return battery
 }
 
 func normalizeCurrentMA(value int64) float64 {
@@ -745,6 +748,9 @@ func (s *Service) collectPerformance(
 	go func() { defer probes.Done(); battery = s.Battery(ctx) }()
 	probes.Wait()
 	result.CPU, result.Memory, result.Frame, result.GPU, result.Battery, result.Network = cpu, memory, frame, gpu, battery, network
+	if result.CPU.PID == 0 {
+		result.CPU.PID = pid
+	}
 	if fpsSource == "gfxinfo-render-rate" {
 		result.RenderFPS = fps
 	} else {
@@ -805,6 +811,11 @@ func (s *Service) collectPerformance(
 		result.MetricStates["battery_current"] = MetricState{State: "measured", Source: battery.Source}
 	} else {
 		result.MetricStates["battery_current"] = MetricState{State: "unsupported", Reason: "battery current source unavailable"}
+	}
+	if battery.Temperature != nil {
+		result.MetricStates["battery_temperature"] = MetricState{State: "measured", Source: "dumpsys-battery"}
+	} else {
+		result.MetricStates["battery_temperature"] = MetricState{State: "unsupported", Reason: "battery temperature unavailable"}
 	}
 	if network.Source != "" {
 		result.Sources["network"] = network.Source
@@ -872,12 +883,24 @@ func (s *Service) NetworkStatus(ctx context.Context) (NetStatus, error) {
 		return NetStatus{}, err
 	}
 	upper := strings.ToUpper(out)
-	status := NetStatus{ConnectedType: -1, Connected: strings.Contains(upper, "CONNECTED") || strings.Contains(upper, "ACTIVE NETWORK")}
-	if status.Connected && strings.Contains(upper, "WIFI") {
-		status.ConnectedType = 1
-	} else if status.Connected && strings.Contains(upper, "MOBILE") {
-		status.ConnectedType = 0
-		status.MobileConnected = true
+	status := NetStatus{ConnectedType: -1}
+	// Match positive transport records. A broad substring check treats
+	// DISCONNECTED and NO ACTIVE NETWORK as connected.
+	for _, line := range strings.Split(upper, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.Contains(line, "DISCONNECTED") || strings.Contains(line, "NO ACTIVE NETWORK") {
+			continue
+		}
+		if !strings.Contains(line, "CONNECTED") && !strings.Contains(line, "ACTIVE NETWORK") {
+			continue
+		}
+		status.Connected = true
+		if strings.Contains(line, "WIFI") {
+			status.ConnectedType = 1
+		} else if strings.Contains(line, "MOBILE") {
+			status.ConnectedType = 0
+			status.MobileConnected = true
+		}
 	}
 	return status, nil
 }

@@ -7,42 +7,135 @@ import java.util.Set;
 
 /** Conservative filter for irreversible or externally fulfilled generic actions. */
 final class SafetyActionPolicy {
-    private static final Set<String> LANGUAGE_SETTING_LABELS = new HashSet<>(Arrays.asList(
-            "language", "languages", "locale",
-            "app language", "display language", "change language", "switch language", "system language", "select language",
-            "语言", "語言", "语言设置", "語言設置", "语言设定", "語言設定", "切换语言", "切換語言",
-            "应用语言", "應用語言", "显示语言", "顯示語言", "多语言", "多語言", "选择语言", "選擇語言"
-    ));
+    private static final Set<String> LANGUAGE_SETTING_LABELS = LexiconConfig.current().sceneSet("languageSettingLabels");
 
-    private static final Set<String> LANGUAGE_OPTION_LABELS = new HashSet<>(Arrays.asList(
-            "english", "chinese", "spanish", "french", "german", "korean", "russian",
-            "portuguese", "arabic", "hindi", "vietnamese", "indonesian", "malay",
-            "turkish", "italian", "polish", "dutch", "thai", "ukrainian", "czech",
-            "swedish", "danish", "finnish", "norwegian", "romanian", "hungarian",
-            "greek", "hebrew", "japanese",
-            "中文", "简体中文", "简体", "繁体中文", "繁体", "繁體中文", "繁體", "简體中文", "简體",
-            "英语", "英文", "汉语", "漢語", "日语", "日語", "日本語", "韩语", "韓語", "한국어",
-            "español", "français", "deutsch", "русский", "português", "العربية", "हिन्दी",
-            "tiếng việt", "bahasa indonesia", "bahasa melayu", "türkçe", "italiano",
-            "polski", "nederlands", "ไทย", "ภาษาไทย", "українська", "čeština", "svenska",
-            "dansk", "suomi", "norsk", "română", "magyar", "ελληνικά", "עברית"
-    ));
+    private static final Set<String> LANGUAGE_OPTION_LABELS = LexiconConfig.current().sceneSet("languageOptionLabels");
+    private static final Set<String> LANGUAGE_CONFIRM_LABELS = LexiconConfig.current().sceneSet("languageConfirmLabels");
+    private static final Set<String> ONBOARDING_SKIP_MARKERS = LexiconConfig.current().sceneSet("onboardingSkipMarkers");
+    private static final Set<String> ONBOARDING_FORWARD_MARKERS = LexiconConfig.current().sceneSet("onboardingForwardMarkers");
+    private static final Set<String> VISIBLE_BACK_LABELS = LexiconConfig.current().sceneSet("visibleBackLabels");
 
-    private static final String[] INSTALL_OR_DOWNLOAD_MARKERS = {
-            "install", "download", "get app", "play store", "app store",
-            "安装", "下载", "获取应用", "应用商店"
-    };
+    private static final LexiconConfig.TermMatcher INSTALL_OR_DOWNLOAD_MATCHER = LexiconConfig.current().safetyMatcher("installOrDownloadMarkers");
+
+    private static final Set<String> BILLING_LABELS = LexiconConfig.current().safetySet("billingLabels");
+    private static final java.util.regex.Pattern BILLING_SEPARATORS = java.util.regex.Pattern.compile("[\\p{P}\\s]+");
+    private static final Set<String> BILLING_SUBMISSIONS = normalizedBillingSubmissions();
+
+    private static Set<String> normalizedBillingSubmissions() {
+        Set<String> raw = LexiconConfig.current().safetySet("subscriptionSubmitLabels");
+        Set<String> out = new HashSet<>(raw.size() * 2);
+        for (String item : raw) {
+            if (item == null || item.isEmpty()) continue;
+            out.add(item);
+            String stripped = BILLING_SEPARATORS.matcher(item).replaceAll("");
+            if (!stripped.isEmpty()) out.add(stripped);
+        }
+        return java.util.Collections.unmodifiableSet(out);
+    }
+    private static final String PRICE_NUMBER = "[0-9]+(?:[.,][0-9]+)*";
+    private static final String PRICE_UNIT = "(?:[a-z]{2,3})?\\p{Sc}";
+    private static final String PRICE_AMOUNT = "(?:" + PRICE_UNIT + "\\s*" + PRICE_NUMBER + "|" + PRICE_NUMBER + "\\s*" + PRICE_UNIT + ")";
+    private static final java.util.regex.Pattern PRICED_SUBMISSION = java.util.regex.Pattern.compile(
+            "(?:(?:buy|purchase|pay)(?:\\s+now)?(?:\\s+for)?\\s+" + PRICE_AMOUNT
+                    + "|(?:使用|用|以)\\s*" + PRICE_AMOUNT + "\\s*(?:购买|購買|支付)"
+                    + "|(?:购买|購買|支付)\\s*" + PRICE_AMOUNT + ")");
+
+    static boolean billingEvidence(String value) {
+        return !value.isEmpty() && (SpecialHandler.CURRENCY_PRICE.matcher(value).find() || BILLING_LABELS.contains(normalizeLabel(value))
+                || pricedSubmission(value));
+    }
+
+    private static boolean pricedSubmission(String value) {
+        return PRICED_SUBMISSION.matcher(value.trim().toLowerCase(Locale.ROOT)).matches();
+    }
+
+    static boolean submitsBilling(String value) {
+        if (value.isEmpty()) return false;
+        String label = value.toLowerCase(Locale.ROOT).replace("&amp;", "&");
+        return BILLING_SUBMISSIONS.contains(BILLING_SEPARATORS.matcher(label).replaceAll(""))
+                || pricedSubmission(label);
+    }
 
     private SafetyActionPolicy() {}
+
+    // Account-removal evidence also identifies confirmation dialogs.
+    static boolean accountRemovalIntent(String value) {
+        if (value == null || value.isEmpty()) return false;
+        String compact = compactLetters(value);
+        return !compact.isEmpty() && ACCOUNT_REMOVAL_MATCHER.containsIn(compact);
+    }
+
+    private static String compactLetters(String value) {
+        StringBuilder sb = new StringBuilder(value.length());
+        for (int i = 0, n = value.length(); i < n; ) {
+            int cp = value.codePointAt(i);
+            i += Character.charCount(cp);
+            if (Character.isLetter(cp)) {
+                sb.appendCodePoint(Character.toLowerCase(cp));
+            }
+        }
+        return sb.toString();
+    }
+
+    private static final LexiconConfig.TermMatcher ACCOUNT_REMOVAL_MATCHER = LexiconConfig.current().safetyMatcher("accountRemoval");
+
+    static boolean irreversibleWarning(String value) {
+        if (value == null || value.isEmpty()) return false;
+        return IRREVERSIBLE_WARNINGS_MATCHER.containsIn(normalizeLabel(value));
+    }
+
+    private static final LexiconConfig.TermMatcher IRREVERSIBLE_WARNINGS_MATCHER = LexiconConfig.current().safetyMatcher("irreversibleWarning");
+
+    static boolean confirmsIrreversibleAction(String value) {
+        return CONFIRM_IRREVERSIBLE.contains(normalizeLabel(value));
+    }
+
+    private static final Set<String> CONFIRM_IRREVERSIBLE = LexiconConfig.current().safetySet("confirmationLabels");
 
     static boolean blocksGenericAction(String text, String description, String resourceId) {
         String candidate = ((text == null ? "" : text) + " " +
                 (description == null ? "" : description) + " " +
-                (resourceId == null ? "" : resourceId)).toLowerCase(Locale.ROOT);
-        for (String marker : INSTALL_OR_DOWNLOAD_MARKERS) {
-            if (candidate.contains(marker)) return true;
+                resourceEntry(resourceId)).toLowerCase(Locale.ROOT);
+        if (INSTALL_OR_DOWNLOAD_MATCHER.containsIn(candidate)) return true;
+        return removalControl(text, description, resourceId) || verificationRequest(text) || verificationRequest(description);
+    }
+
+    private static final java.util.regex.Pattern CODE_REQUEST = java.util.regex.Pattern.compile(
+            "(?i)(?:get|send|resend|request)\\s+(?:me\\s+)?(?:(?:a|an|the)\\s+)?(?:new\\s+)?"
+            + "(?:(?:verification|security|sms|email|one[-\\s]time)\\s+code|otp|one[-\\s]time\\s+password)(?:\\s+again)?"
+            + "|(?:send|resend)\\s+(?:the\\s+)?code(?:\\s+again)?"
+            + "|(?:获取|獲取|请求|請求|发送|發送|重发|重發|重新(?:发送|發送|获取|獲取))\\s*"
+            + "(?:短信|簡訊|短訊|手机|手機|邮箱|郵箱|邮件|郵件)?\\s*(?:验证码|驗證碼|校验码|校驗碼|动态码|動態碼)");
+
+    static boolean verificationRequest(String label) {
+        return label != null && !label.isEmpty() && CODE_REQUEST.matcher(label.trim()).matches();
+    }
+
+    private static final java.util.regex.Pattern REMOVE_WORD = java.util.regex.Pattern.compile(
+            "(?:^|[^\\p{L}])(?:delete|remove)(?:$|[^\\p{L}])|删除|刪除|移除");
+    private static final java.util.regex.Pattern ERASE_CHARACTER = java.util.regex.Pattern.compile(
+            "(?:^|[^a-z])(?:backspace|back space|delete (?:previous |next |last )?(?:character|char)|forward delete)(?:$|[^a-z])|退格|删除(?:上一个|下一个|最后一个)?字符");
+    private static final java.util.regex.Pattern CAMEL_BOUNDARY = java.util.regex.Pattern.compile("([a-z])([A-Z])");
+
+    static boolean removalControl(String text, String description, String resourceId) {
+        String entry = resourceEntry(resourceId == null ? "" : CAMEL_BOUNDARY.matcher(resourceId).replaceAll("$1_$2")).replace('_',' ');
+        String[] evidence = {normalizeLabel(text), normalizeLabel(description), entry};
+        boolean bareDelete = false, characterKey = false;
+        for (String value : evidence) {
+            if (accountRemovalIntent(value)) return true;
+            if (ERASE_CHARACTER.matcher(value).find()) {
+                characterKey = true;
+                // A character key's identifier must not mask a different destructive label.
+                value = ERASE_CHARACTER.matcher(value).replaceAll(" ");
+            }
+            if (!REMOVE_WORD.matcher(value).find()) continue;
+            if ("delete".equals(value) || "删除".equals(value) || "刪除".equals(value)) {
+                bareDelete = true;
+            } else {
+                return true;
+            }
         }
-        return false;
+        return bareDelete && !characterKey;
     }
 
     static String activitySimpleName(String activity) {
@@ -78,14 +171,25 @@ final class SafetyActionPolicy {
     /** Display-language controls stay out of exploration. Scene keywords cover Chinese and English only. */
     static boolean blocksLanguageSwitch(String text, String description, String resourceId) {
         if (isLanguageOptionLabel(text) || isLanguageOptionLabel(description)) return false;
-        String entry = resourceEntry(resourceId);
-        if (entry.contains("language") || entry.contains("locale") || entry.contains("i18n")
-                || entry.contains("lang_") || entry.contains("_lang") || "lang".equals(entry)) {
-            return true;
+        String label = normalizeLabel(text);
+        String accessibleLabel = normalizeLabel(description);
+        if (LANGUAGE_SETTING_LABELS.contains(label) || LANGUAGE_SETTING_LABELS.contains(accessibleLabel)) return true;
+        if (!hasLanguageResource(resourceId)) return false;
+        if (label.isEmpty() && accessibleLabel.isEmpty()) return true;
+        String entry = resourceEntry(resourceId).replace("_", "");
+        for (String name : LANGUAGE_RESOURCE_NAMES) {
+            if (entry.equals(name)) return true;
+            for (String qualifier : LANGUAGE_SETTING_QUALIFIERS) {
+                if (entry.contains(qualifier + name) || entry.contains(name + qualifier)) return true;
+            }
         }
-        return LANGUAGE_SETTING_LABELS.contains(normalizeLabel(text))
-                || LANGUAGE_SETTING_LABELS.contains(normalizeLabel(description));
+        return false;
     }
+
+    private static final String[] LANGUAGE_RESOURCE_NAMES = {"language", "locale", "lang", "i18n"};
+    private static final String[] LANGUAGE_SETTING_QUALIFIERS = {
+            "app", "system", "display", "change", "switch", "select", "pick", "setting", "preference"
+    };
 
     static boolean blocksLanguagePageAction(String activity, String actionType, boolean scroll) {
         if (scroll || "back".equals(actionType)) return false;
@@ -97,74 +201,57 @@ final class SafetyActionPolicy {
     }
 
     static boolean isLanguagePickerConfirm(String value) {
-        switch (normalizeLabel(value)) {
-            case "continue":
-            case "next":
-            case "skip":
-            case "get started":
-            case "start exploring":
-            case "ok":
-            case "okay":
-            case "confirm":
-            case "done":
-            case "apply":
-            case "继续":
-            case "下一步":
-            case "跳过":
-            case "确定":
-            case "确认":
-            case "完成":
-                return true;
-            default:
-                return false;
-        }
+        if (isForwardLabel(value)) return true;
+        String label = normalizeLabel(value);
+        return LANGUAGE_CONFIRM_LABELS.contains(label) || ONBOARDING_SKIP_MARKERS.contains(label);
+    }
+
+    static boolean isForwardLabel(String value) {
+        return ONBOARDING_FORWARD_MARKERS.contains(normalizeLabel(value));
     }
 
     static boolean isBackControl(String text, String description, String resourceId) {
-        String entry = resourceEntry(resourceId);
-        if (entry.contains("back_iv") || entry.contains("navigation_iv") || "back".equals(entry)) return true;
         String label = normalizeLabel(text);
-        if (label.isEmpty()) label = normalizeLabel(description);
-        return "back".equals(label) || "navigate up".equals(label) || "返回".equals(label) || "返回上一页".equals(label);
+        String accessibleLabel = normalizeLabel(description);
+        if (label.isEmpty() && accessibleLabel.isEmpty()) return "back".equals(resourceEntry(resourceId));
+        return isBackLabel(label) || isBackLabel(accessibleLabel);
+    }
+
+    private static boolean isBackLabel(String label) {
+        return VISIBLE_BACK_LABELS.contains(label);
     }
 
     static boolean isStartupLanguageSurface(String activity) {
         String name = activitySimpleName(activity);
+        if (activity != null && SpecialHandler.isSystemSettings(activity.split("/", 2)[0])) return false;
         if (name.contains("launcher")) return false;
         return !name.contains("setting") && !name.contains("language") && !name.contains("locale");
-    }
-
-    static int startupLanguageRank(String value) {
-        switch (normalizeLabel(value)) {
-            case "english":
-                return 2;
-            case "中文":
-            case "简体中文":
-            case "简體中文":
-            case "简体":
-            case "简體":
-                return 1;
-            default:
-                return 0;
-        }
-    }
-
-    static int bestStartupLanguageRank(java.util.List<String[]> taps) {
-        int rank = 0;
-        if (taps == null) return 0;
-        for (String[] tap : taps) {
-            if (tap == null) continue;
-            if (tap.length > 0) rank = Math.max(rank, startupLanguageRank(tap[0]));
-            if (tap.length > 1) rank = Math.max(rank, startupLanguageRank(tap[1]));
-        }
-        return rank;
     }
 
     static boolean isLanguagePickerNeutral(String text, String description, String resourceId) {
         if (isBackControl(text, description, resourceId)) return true;
         if (normalizeLabel(text).isEmpty() && normalizeLabel(description).isEmpty()) return true;
         return LANGUAGE_SETTING_LABELS.contains(normalizeLabel(text))
-                || LANGUAGE_SETTING_LABELS.contains(normalizeLabel(description));
+                || LANGUAGE_SETTING_LABELS.contains(normalizeLabel(description))
+                || isAppLanguagePrompt(text) || isAppLanguagePrompt(description);
+    }
+
+    static boolean isAppLanguagePrompt(String text) {
+        switch (normalizeLabel(text)) {
+            case "choose your app language": case "choose app language":
+            case "select app language": case "select your app language":
+            case "langue de l’application": case "langue de l'application": case "app-sprache":
+            case "选择应用语言": case "選擇應用語言":
+                return true;
+            default: return false;
+        }
+    }
+
+    static boolean unrelatedPickerHeading(String text) {
+        String label = normalizeLabel(text);
+        return !label.isEmpty() && !isLanguageOptionLabel(label) && !LANGUAGE_SETTING_LABELS.contains(label)
+                && !isAppLanguagePrompt(label) && !isLanguagePickerConfirm(label)
+                && !(label.equals("welcome") || label.equals("bienvenue") || label.equals("欢迎") || label.equals("choose language") || label.equals("choose your language"));
     }
 
     static boolean hasLanguageResource(String resourceId) {
@@ -198,9 +285,7 @@ final class SafetyActionPolicy {
         if (scroll || back || isBackControl(text, description, resourceId)) return false;
         if (!isLanguageOptionLabel(text) && !isLanguageOptionLabel(description)) return false;
         if (!hasLanguageResource(resourceId)) return false;
-        if (!isStartupLanguageSurface(activity) || !isLanguagePickerPage(taps)) return true;
-        int mine = Math.max(startupLanguageRank(text), startupLanguageRank(description));
-        return mine == 0 || mine != bestStartupLanguageRank(taps);
+        return true;
     }
 
     static boolean isLanguagePickerPage(java.util.List<String[]> taps) {
@@ -211,7 +296,7 @@ final class SafetyActionPolicy {
     /**
      * A first-launch language page has at least two controls whose whole text is a language name.
      * Confirm and skip labels do not keep it ordinary. A real content control does.
-     * On that page the startup choice stays available: English, otherwise 中文. Other taps stay blocked.
+     * Only the verified startup selector may choose or confirm a locale.
      * On a mixed page only the language names are blocked.
      */
     static boolean blocksLanguagePickerTap(java.util.List<String[]> taps, String activity, String text, String description, String resourceId, boolean scroll, boolean back) {
@@ -221,8 +306,7 @@ final class SafetyActionPolicy {
         int other = census[1];
         if (options < 2) return false;
         if (other == 0) {
-            int mine = Math.max(startupLanguageRank(text), startupLanguageRank(description));
-            return !isStartupLanguageSurface(activity) || mine == 0 || mine != bestStartupLanguageRank(taps);
+            return true;
         }
         if (isStartupLanguageSurface(activity) && (isLanguagePickerConfirm(text) || isLanguagePickerConfirm(description))) return true;
         return isLanguageOptionLabel(text) || isLanguageOptionLabel(description);
@@ -236,7 +320,16 @@ final class SafetyActionPolicy {
     }
 
     static void selfTest() {
+        if (!isBackControl("返回", "", "demo:id/action") || !isBackControl("Toolbar", "Navigate up", "demo:id/action")
+                || !isBackControl("", "", "demo:id/back"))
+            throw new AssertionError("accessible navigation label or unlabeled back resource was missed");
+        if (isBackControl("", "", "demo:id/navigation_iv") || isBackControl("", "", "demo:id/back_iv")
+                || isBackControl("", "", "demo:id/background") || isBackControl("Open", "", "demo:id/back")
+                || isBackControl("", "Settings", "demo:id/back"))
+            throw new AssertionError("ambiguous resource or conflicting accessible label was treated as back");
         if (!blocksGenericAction("安装", "", "")) throw new AssertionError("Chinese install CTA was not blocked");
+        if (!confirmsIrreversibleAction("Proceed") || !confirmsIrreversibleAction("Accept") || !confirmsIrreversibleAction("Agree"))
+            throw new AssertionError("generic irreversible confirmation labels were not recognized");
         if (!blocksGenericAction("", "Download now", "")) throw new AssertionError("download CTA was not blocked");
         if (!blocksGenericAction("", "", "com.example:id/install_button")) throw new AssertionError("install resource was not blocked");
         if (blocksGenericAction("开始游戏", "", "com.example:id/play")) throw new AssertionError("ordinary game action was blocked");
@@ -256,18 +349,18 @@ final class SafetyActionPolicy {
             throw new AssertionError("language page still accepted an onboarding tap");
         java.util.List<String[]> launchPicker = java.util.Arrays.asList(
                 new String[] {"中文", ""}, new String[] {"English", ""}, new String[] {"继续", ""});
-        if (blocksLanguagePickerTap(launchPicker, "com.example/.MainActivity", "English", "", "", false, false)
+        if (!blocksLanguagePickerTap(launchPicker, "com.example/.MainActivity", "English", "", "", false, false)
                 || !blocksLanguagePickerTap(launchPicker, "com.example/.MainActivity", "中文", "", "", false, false)
                 || !blocksLanguagePickerTap(launchPicker, "com.example/.MainActivity", "继续", "", "", false, false)
                 || !blocksLanguagePickerTap(launchPicker, "com.example/.SettingsActivity", "English", "", "", false, false)
                 || blocksLanguagePickerTap(launchPicker, "com.example/.MainActivity", "", "", "", true, false))
-            throw new AssertionError("first-launch language page did not keep English as the only choice");
+            throw new AssertionError("unverified picker exposed a locale or confirmation");
         if (blocksLanguageSwitch("English", "", "com.example:id/language_en"))
             throw new AssertionError("startup language name was hidden by its resource");
         if (!blocksNamedLanguageResource(java.util.Arrays.asList(new String[] {"中文", "", "com.example:id/app_language"}, new String[] {"Play", ""}), "com.example/.MainActivity", "中文", "", "com.example:id/app_language", false, false))
             throw new AssertionError("settings language value was tappable from its resource");
-        if (blocksNamedLanguageResource(launchPicker, "com.example/.MainActivity", "English", "", "com.example:id/language_en", false, false))
-            throw new AssertionError("startup English choice was blocked by its resource");
+        if (!blocksNamedLanguageResource(launchPicker, "com.example/.MainActivity", "English", "", "com.example:id/language_en", false, false))
+            throw new AssertionError("unverified language resource was allowed");
         java.util.List<String[]> mixed = java.util.Arrays.asList(
                 new String[] {"中文", ""}, new String[] {"English", ""}, new String[] {"Play", ""});
         if (!blocksLanguagePickerTap(mixed, "com.example/.MainActivity", "English", "", "", false, false) || blocksLanguagePickerTap(mixed, "com.example/.MainActivity", "Play", "", "", false, false))
@@ -275,6 +368,8 @@ final class SafetyActionPolicy {
         java.util.List<String[]> single = java.util.Arrays.asList(new String[] {"中文", ""}, new String[] {"Play", ""});
         if (blocksLanguagePickerTap(single, "com.example/.MainActivity", "中文", "", "", false, false))
             throw new AssertionError("one language name blocked an ordinary page");
+        if (!submitsBilling("Trial & Subscribe") || !submitsBilling("试用&订阅") || !submitsBilling("One-Time Purchase"))
+            throw new AssertionError("billing submission with punctuation was not normalized");
         System.out.println("SafetyActionPolicy self-test passed");
     }
 }

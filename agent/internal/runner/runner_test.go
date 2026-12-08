@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -24,6 +25,15 @@ func (f fakeActivitySource) Activities(_ context.Context, _ string) ([]string, e
 	return f.activities, f.err
 }
 
+type fakeActivityMetadataSource struct {
+	fakeActivitySource
+	metadata []ActivityMetadata
+}
+
+func (f fakeActivityMetadataSource) ActivityMetadata(_ context.Context, _ string) ([]ActivityMetadata, error) {
+	return append([]ActivityMetadata(nil), f.metadata...), nil
+}
+
 type helperFactory struct{}
 
 func (helperFactory) Command(_ context.Context, config RunConfig) *exec.Cmd {
@@ -31,6 +41,9 @@ func (helperFactory) Command(_ context.Context, config RunConfig) *exec.Cmd {
 	command.Env = append(os.Environ(), "XTEST_RUNNER_HELPER=1")
 	if config.RequestID == "artifact-failure" {
 		command.Env = append(command.Env, "XTEST_RUNNER_FAIL=1")
+	}
+	if config.RequestID == "bridge-disconnect" {
+		command.Env = append(command.Env, "XTEST_RUNNER_BRIDGE_DISCONNECT=1")
 	}
 	if config.RequestID == "live-state" {
 		command.Env = append(command.Env, "XTEST_RUNNER_LIVE=1")
@@ -70,7 +83,7 @@ func TestProcessExitPublishesFinalizingWithoutBlockingStop(t *testing.T) {
 	root := t.TempDir()
 	screenshot := &blockingFinalScreenshot{entered: make(chan struct{}), release: make(chan struct{})}
 	manager := NewWithArtifacts(helperFactory{}, filepath.Join(root, "stop"), filepath.Join(root, "legacy.log"), filepath.Join(root, "artifacts"), screenshot)
-	if _, err := manager.Start(RunConfig{RequestID: "finalizing-state", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100}); err != nil {
+	if _, err := manager.Start(RunConfig{RequestID: "finalizing-state", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100, ScreenshotMode: "session"}); err != nil {
 		t.Fatal(err)
 	}
 	manager.mu.Lock()
@@ -137,6 +150,10 @@ func TestRunnerHelperProcess(t *testing.T) {
 		fmt.Println(`{"state":"target_case_failed","requestId":"artifact-failure","package":"com.example.app","events":2,"error":"fixture failure"}`)
 		os.Exit(1)
 	}
+	if os.Getenv("XTEST_RUNNER_BRIDGE_DISCONNECT") == "1" {
+		fmt.Println(`{"state":"ui_automation_disconnected","package":"com.example.app","events":2}`)
+		os.Exit(0)
+	}
 	fmt.Println(`{"state":"completed","requestId":"artifact-1","package":"com.example.app","events":3}`)
 	os.Exit(0)
 }
@@ -166,6 +183,41 @@ func TestStateRefreshesMetricsWhileRunnerIsActive(t *testing.T) {
 	}
 }
 
+func TestStateCachesUnchangedEventLog(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "events.jsonl")
+	line1 := `{"state":"node_tap","package":"com.example.app","activity":"com.example.app/.MainActivity","scene":"scene-a","node":"button-a","time":1789034405662}` + "\n"
+	if err := os.WriteFile(logPath, []byte(line1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parseCalls := 0
+	manager := &Manager{
+		state: State{Running: true, RequestID: "cache-test", Package: "com.example.app", LogPath: logPath},
+		eventLogParser: func(path string) (eventRecord, []string, ExplorationMetrics, liveState, error) {
+			parseCalls++
+			return parseEventLog(path)
+		},
+	}
+	first := manager.State()
+	second := manager.State()
+	if parseCalls != 1 {
+		t.Fatalf("expected unchanged event log to parse once, got %d", parseCalls)
+	}
+	if first.Events != 1 || second.Events != 1 || second.Exploration.Taps != 1 {
+		t.Fatalf("unexpected cached state: first=%+v second=%+v", first, second)
+	}
+	line2 := `{"state":"node_scroll","package":"com.example.app","activity":"com.example.app/.DetailActivity","scene":"scene-b","time":1789034406662}` + "\n"
+	if err := os.WriteFile(logPath, []byte(line1+line2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	third := manager.State()
+	if parseCalls != 2 {
+		t.Fatalf("expected modified event log to trigger re-parse, got %d", parseCalls)
+	}
+	if third.Events != 2 || third.CurrentActivity != "com.example.app/.DetailActivity" || third.Exploration.Scrolls != 1 {
+		t.Fatalf("unexpected refreshed state: %+v", third)
+	}
+}
+
 func TestValidate(t *testing.T) {
 	good := RunConfig{Package: "com.example.app", DurationSeconds: 60, ThrottleMillis: 500}
 	if err := good.Validate(); err != nil {
@@ -192,6 +244,28 @@ func TestRunnerControlTokenIsActiveOnlyWhileRunning(t *testing.T) {
 	manager.state.Running = false
 	if _, ok := manager.AuthorizeControlToken("secret-token"); ok {
 		t.Fatal("inactive Runner token was accepted")
+	}
+}
+
+func TestRunnerPickerAuthorizationAndAppProcessConfig(t *testing.T) {
+	c := RunConfig{Package: "com.example.app", RequestID: "picker", DurationSeconds: 10, ThrottleMillis: 100, PickerFixtureSHA256: strings.Repeat("ab", 32)}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s := strings.Join((AppProcessFactory{}).Command(context.Background(), c).Args, " ")
+	if !strings.Contains(s, "--picker-fixture-sha256 "+c.PickerFixtureSHA256) {
+		t.Fatalf("Runner argv missing configured digest: %s", s)
+	}
+	m := &Manager{state: State{Running: true}, controlToken: "active", pickerConfig: c, pickerContext: context.Background()}
+	if owner, _, ok := m.AuthorizePicker("active"); !ok || owner.PickerFixtureSHA256 != c.PickerFixtureSHA256 {
+		t.Fatal("active picker config missing")
+	}
+	if _, _, ok := m.AuthorizePicker("other"); ok {
+		t.Fatal("wrong token accepted")
+	}
+	m.stopRequested = true
+	if _, _, ok := m.AuthorizePicker("active"); ok {
+		t.Fatal("stopping runner can still issue picker input")
 	}
 }
 
@@ -258,7 +332,7 @@ func TestLegacy(t *testing.T) {
 func TestArtifactSessionContainsManifestCoverageAndScreenshots(t *testing.T) {
 	root := t.TempDir()
 	manager := NewWithArtifacts(helperFactory{}, filepath.Join(root, "stop"), filepath.Join(root, "legacy.log"), filepath.Join(root, "artifacts"), pngScreenshot{})
-	state, err := manager.Start(RunConfig{RequestID: "artifact-1", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100, Seed: 7, TargetToken: "must-not-be-persisted"})
+	state, err := manager.Start(RunConfig{RequestID: "artifact-1", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100, Seed: 7, TargetToken: "must-not-be-persisted", ScreenshotMode: "session"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,6 +375,160 @@ func TestArtifactSessionContainsManifestCoverageAndScreenshots(t *testing.T) {
 	}
 	if state.Identity.SessionID == "" || state.Identity.OwnerToken == "" || strings.Contains(string(manifest), `"ownerToken"`) {
 		t.Fatalf("execution identity missing or owner token persisted: %s", manifest)
+	}
+}
+
+func TestRunnerBusinessCoverageArtifactsUseDeclaredScope(t *testing.T) {
+	root := t.TempDir()
+	manager := NewWithArtifacts(
+		helperFactory{},
+		filepath.Join(root, "stop"),
+		filepath.Join(root, "legacy.log"),
+		filepath.Join(root, "artifacts"),
+		nil,
+		fakeActivitySource{activities: []string{"com.example.app/.MainActivity", "com.example.app/.DetailActivity", "com.example.app/.SavedEntry"}},
+	)
+	config := RunConfig{
+		RequestID:       "business-coverage",
+		Package:         "com.example.app",
+		DurationSeconds: 2,
+		ThrottleMillis:  100,
+		BusinessScope: BusinessScope{
+			BusinessActivities: []string{
+				"com.example.app/.MainActivity",
+				"com.example.app/.SavedEntry",
+			},
+			BusinessPrerequisites: map[string]string{
+				"com.example.app/.SavedEntry": "requires a saved entry",
+			},
+		},
+	}
+	if _, err := manager.Start(config); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state, err := manager.WaitFinalized(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state.BusinessCoverage == nil {
+		t.Fatal("runner did not publish business coverage")
+	}
+	declaredJSON, err := os.ReadFile(state.CoveragePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var declared ActivityCoverage
+	if err := json.Unmarshal(declaredJSON, &declared); err != nil || declared.CoverageBasis != "android-package-manager" || declared.Declared != 3 || len(declared.Covered) != 2 || len(declared.Prerequisites) != 0 {
+		t.Fatalf("package declaration coverage=%s err=%v", declaredJSON, err)
+	}
+	declaredTXT, err := os.ReadFile(filepath.Join(state.ArtifactDir, "activity_coverage.txt"))
+	if err != nil || !strings.Contains(string(declaredTXT), "covered=2/3\n") || strings.Contains(string(declaredTXT), "prerequisite=") {
+		t.Fatalf("package declaration TXT=%s err=%v", declaredTXT, err)
+	}
+	coverage := state.BusinessCoverage
+	if coverage.CoverageBasis != "business-activities" || coverage.Declared != 2 ||
+		len(coverage.Covered) != 1 || len(coverage.Uncovered) != 1 ||
+		coverage.Uncovered[0] != "com.example.app/.SavedEntry" {
+		t.Fatalf("unexpected business coverage: %+v", coverage)
+	}
+	if coverage.Prerequisites["com.example.app/.SavedEntry"] != "requires a saved entry" {
+		t.Fatalf("prerequisite missing from coverage: %+v", coverage.Prerequisites)
+	}
+	if got := coverage.FirstObservedAt["com.example.app/.MainActivity"]; got.UnixMilli() != 1789034405481 || coverage.UncoveredAtStopReason != state.StopReason {
+		t.Fatalf("business observation time=%v stop=%q", got, coverage.UncoveredAtStopReason)
+	}
+	jsonValue, err := os.ReadFile(filepath.Join(state.ArtifactDir, "business_coverage.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ActivityCoverage
+	if err := json.Unmarshal(jsonValue, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Declared != 2 || decoded.CoverageBasis != "business-activities" ||
+		decoded.Prerequisites["com.example.app/.SavedEntry"] != "requires a saved entry" {
+		t.Fatalf("JSON coverage=%+v", decoded)
+	}
+	txtValue, err := os.ReadFile(filepath.Join(state.ArtifactDir, "business_coverage.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txt := string(txtValue)
+	for _, expected := range []string{
+		"coverageBasis=business-activities",
+		"covered=1/2",
+		"uncovered=com.example.app/.SavedEntry",
+		"firstObservedAt=com.example.app/.MainActivity ",
+		"uncoveredAtStopReason=" + state.StopReason,
+		"prerequisite=com.example.app/.SavedEntry requires a saved entry",
+	} {
+		if !strings.Contains(txt, expected) {
+			t.Fatalf("TXT coverage missing %q: %s", expected, txt)
+		}
+	}
+}
+
+func TestSkipScreenshotsPreservesRunResults(t *testing.T) {
+	for _, test := range []struct{ id, reason string }{
+		{"artifact-1", "completed"},
+		{"artifact-failure", "target_case_failed"},
+		{"bridge-disconnect", "ui_automation_disconnected"},
+	} {
+		t.Run(test.reason, func(t *testing.T) {
+			root := t.TempDir()
+			pictures := &blockingFinalScreenshot{entered: make(chan struct{}), release: make(chan struct{})}
+			close(pictures.release)
+			manager := NewWithArtifacts(helperFactory{}, filepath.Join(root, "stop"), filepath.Join(root, "legacy.log"), filepath.Join(root, "artifacts"), pictures)
+			config := RunConfig{RequestID: test.id, Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100}
+			if err := json.Unmarshal([]byte(`{"skipScreenshots":true}`), &config); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.Start(config); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			state, err := manager.WaitFinalized(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state.StopReason != test.reason || state.Events == 0 || state.Exploration.Edges == 0 {
+				t.Fatalf("final state lost reason or metrics: %+v", state)
+			}
+			if pictures.calls != 0 || len(state.Screenshots) != 0 {
+				t.Fatalf("screenshot provider calls=%d paths=%v", pictures.calls, state.Screenshots)
+			}
+			files, err := filepath.Glob(filepath.Join(state.ArtifactDir, "*.png"))
+			if err != nil || len(files) > 0 {
+				t.Fatalf("unexpected screenshot files %v error=%v", files, err)
+			}
+			manifest, err := os.ReadFile(state.ManifestPath)
+			if err != nil || !strings.Contains(string(manifest), `"skipScreenshots": true`) {
+				t.Fatalf("manifest missing capture preference: err=%v", err)
+			}
+			config.SkipScreenshots = false
+			if _, err := manager.Start(config); !errors.Is(err, ErrRequestConflict) {
+				t.Fatalf("reusing request ID with different screenshot setting: %v", err)
+			}
+		})
+	}
+}
+
+func TestHealthyRunDoesNotCaptureScreenshotsByDefault(t *testing.T) {
+	root := t.TempDir()
+	pictures := &blockingFinalScreenshot{entered: make(chan struct{}), release: make(chan struct{})}
+	close(pictures.release)
+	manager := NewWithArtifacts(helperFactory{}, filepath.Join(root, "stop"), filepath.Join(root, "legacy.log"), filepath.Join(root, "artifacts"), pictures)
+	if _, err := manager.Start(RunConfig{RequestID: "artifact-1", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	state, err := manager.WaitFinalized(ctx)
+	if err != nil || state.StopReason != "completed" || pictures.calls != 0 || len(state.Screenshots) != 0 {
+		t.Fatalf("reason=%q calls=%d screenshots=%v error=%v", state.StopReason, pictures.calls, state.Screenshots, err)
 	}
 }
 
@@ -359,8 +587,9 @@ func TestCrashDiagnosticsBecomeFinalArtifacts(t *testing.T) {
 	if state.FailureType != "app_crash" || state.StopReason != "app_crash" || state.CrashCount != 1 || !state.DiagnosticsAvailable {
 		t.Fatalf("unexpected crash state: %+v", state)
 	}
-	if _, err = os.Stat(filepath.Join(state.ArtifactDir, "failure.png")); err != nil {
-		t.Fatalf("failure screenshot missing: %v", err)
+	records, err := filepath.Glob(filepath.Join(state.ArtifactDir, "crash_*", "incident.json"))
+	if err != nil || len(records) != 1 || len(state.Screenshots) != 0 {
+		t.Fatalf("retrospective incident records=%v screenshots=%v error=%v", records, state.Screenshots, err)
 	}
 	manifest, err := os.ReadFile(state.ManifestPath)
 	if err != nil || !strings.Contains(string(manifest), `"failureType": "app_crash"`) || !strings.Contains(string(manifest), `"crash.json"`) {
@@ -419,7 +648,7 @@ func TestCoverageUsesAndroidPackageManagerActivities(t *testing.T) {
 func TestFailedRunCapturesFailureScreenshot(t *testing.T) {
 	root := t.TempDir()
 	manager := NewWithArtifacts(helperFactory{}, filepath.Join(root, "stop"), filepath.Join(root, "legacy.log"), filepath.Join(root, "artifacts"), pngScreenshot{})
-	state, err := manager.Start(RunConfig{RequestID: "artifact-failure", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100})
+	state, err := manager.Start(RunConfig{RequestID: "artifact-failure", Package: "com.example.app", DurationSeconds: 2, ThrottleMillis: 100, ScreenshotMode: "session"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -451,5 +680,59 @@ func TestLegacyLogRotatesAtLimit(t *testing.T) {
 	}
 	if _, err = os.Stat(path + ".1"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCoverageComparesEquivalentActivityNamesAndRequestedSubset(t *testing.T) {
+	source := fakeActivitySource{activities: []string{"com.example/.Main", "com.example/.Settings"}}
+	observations := []string{"com.example/com.example.Main", "com.example/.Main", "other.app/.Chooser"}
+	discovered := BuildActivityCoverage("com.example", observations, nil, source)
+	subset := BuildActivityCoverage("com.example", observations, []string{"com.example.Main", "com.example/.Main"}, source)
+	if discovered.Declared != 2 || discovered.Observed != 1 || len(discovered.Uncovered) != 1 || len(discovered.ExternalObserved) != 1 || *discovered.CoveragePercent != 50 {
+		t.Fatalf("discovered %+v", discovered)
+	}
+	if subset.CoverageBasis != "requested-subset" || subset.Declared != 1 || *subset.CoveragePercent != 100 {
+		t.Fatalf("subset %+v", subset)
+	}
+}
+
+func TestCoverageClassifiesManifestAndObservedActivityRoles(t *testing.T) {
+	source := fakeActivityMetadataSource{
+		fakeActivitySource: fakeActivitySource{activities: []string{"com.example/.MainActivity", "com.example/.DebugReviewActivity"}},
+		metadata: []ActivityMetadata{
+			{Name: "com.example/.MainActivity", Exported: true, Enabled: true},
+			{Name: "com.example/.DebugReviewActivity", Exported: true, Enabled: true},
+			{Name: "androidx.activity.ComponentActivity", Exported: true, Enabled: true},
+		},
+	}
+	coverage := BuildActivityCoverage("com.example", []string{"com.example/.MainActivity", "com.example/.DebugReviewActivity", "com.android.settings/.Settings"}, nil, source)
+	if coverage.Classification == nil {
+		t.Fatal("activity classification missing")
+	}
+	classification := coverage.Classification
+	if len(classification.Declared) != 3 || len(classification.Exported) != 3 || len(classification.Reachable) != 2 || len(classification.Library) != 1 || len(classification.Review) != 1 || len(classification.System) != 1 {
+		t.Fatalf("unexpected classification: %+v", classification)
+	}
+	if classification.Library[0] != "com.example/androidx.activity.ComponentActivity" {
+		t.Fatalf("library activity was not normalized: %+v", classification.Library)
+	}
+}
+
+func TestAppProcessFactoryPropagatesLexiconPathEnv(t *testing.T) {
+	factory := AppProcessFactory{
+		Classpath:   "/data/local/tmp/xtest-nova-runner.jar",
+		StopFile:    "/data/local/tmp/.stop",
+		LexiconPath: "/data/local/tmp/custom-lexicon.json",
+	}
+	cmd := factory.Command(context.Background(), RunConfig{Package: "com.example", DurationSeconds: 30})
+	found := false
+	for _, kv := range cmd.Env {
+		if kv == "XTEST_NOVA_LEXICON_PATH=/data/local/tmp/custom-lexicon.json" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected XTEST_NOVA_LEXICON_PATH in app_process env, got %v", cmd.Env)
 	}
 }

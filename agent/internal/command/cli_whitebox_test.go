@@ -286,11 +286,18 @@ func TestPullWritesEscapedArchive(t *testing.T) {
 		_, _ = io.WriteString(w, "PK")
 	}))
 	defer server.Close()
-	destination := "/data/local/tmp/xtest-nova-cli-whitebox.zip"
-	native := filepath.FromSlash(destination)
-	t.Cleanup(func() { _ = os.Remove(native) })
+	const destination = "/data/local/tmp/xtest-nova-cli-whitebox.zip"
+	native := filepath.Join(t.TempDir(), "archive.zip")
 	var output strings.Builder
-	err := Run(context.Background(), Invocation{Kind: Pull, TargetPath: "/sdcard/a b", DestPath: destination, JSON: true}, server.URL, server.Client(), &output)
+	runner := cliRunner{baseURL: server.URL, client: server.Client(), output: &output, json: true,
+		writeFile: func(target string, payload []byte) error {
+			if target != destination {
+				t.Fatalf("archive destination %q", target)
+			}
+			return writeDeviceFile(filepath.ToSlash(native), payload)
+		},
+	}
+	err := runner.pull(context.Background(), "/sdcard/a b", destination)
 	if err != nil {
 		t.Fatal(err)
 	}

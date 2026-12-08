@@ -134,15 +134,15 @@ func main() {
 	applications := apps.New(executor, cfg.CommandTimeout, packageMetadata)
 	fileSystem := files.New("/data/local/tmp", "/sdcard", "/storage/emulated/0")
 	automator := automation.New(executor, cfg.CommandTimeout, cfg.LegacyUiAutomator)
+	automator.SetLexiconPath(cfg.LexiconPath)
 	if e = automator.ConfigureNova(cfg.HierarchyProvider, cfg.UiAutomatorAddress); e != nil {
 		log.Fatal(e)
 	}
-	if cfg.HierarchyProvider == "nova" {
-		if startErr := automator.Start(); startErr != nil {
-			log.Printf("Nova hierarchy provider unavailable at startup; system fallback remains active: %v", startErr)
-		}
-	} else if prepErr := automator.PrepareHierarchy(context.Background()); prepErr != nil {
-		log.Printf("Nova hierarchy was selected for this Android build but did not start: %v", prepErr)
+	if prepErr := automator.PrepareHierarchy(context.Background()); prepErr != nil {
+		log.Printf("Nova hierarchy provider unavailable at startup: %v", prepErr)
+	}
+	if err := exploration.LoadLexiconFile(cfg.LexiconPath); err != nil {
+		log.Printf("exploration lexicon override %q ignored (using embedded defaults): %v", cfg.LexiconPath, err)
 	}
 	store, e := configstore.New(cfg.ConfigPath)
 	if e != nil {
@@ -190,12 +190,17 @@ func main() {
 			log.Printf("close Monitor listener: %v", closeErr)
 		}
 	}()
-	runs := runner.NewWithArtifacts(runner.AppProcessFactory{Classpath: cfg.RunnerClasspath, StopFile: cfg.StopFile},
+	runs := runner.NewWithArtifacts(runner.AppProcessFactory{Classpath: cfg.RunnerClasspath, StopFile: cfg.StopFile, LexiconPath: cfg.LexiconPath},
 		cfg.StopFile, cfg.LogFile, artifacts.Root, automator, packageMetadata)
 	touchManager := minitouch.New("/data/local/tmp/minitouch", "/data/local/tmp/xtest-nova-minitouch.log", "@minitouch")
 	recorder := screenrecord.New(artifacts.Root)
 	scrcpyManager := scrcpy.New()
 	explorer := exploration.New(automator, d, executor, scrcpyManager)
+	explorer.EnableIncidentCapture(automator)
+	explorer.SetActivitySource(packageMetadata)
+	explorer.SetFrameSource(exploration.FrameSourceFunc(automator.Screenshot))
+	explorer.SetFastActionInjector(automator)
+	explorer.SetDirectVisualLocator(automator)
 	recordReplay := recordreplay.New(artifacts.Root, touchreader.OSCapture{}, d, executor, scrcpyManager, automator)
 	taskManager := tasks.New()
 	var lanAuth []httpapi.LANAuthConfig
@@ -289,7 +294,7 @@ func main() {
 		})
 	}
 	_, _ = recorder.Stop()
-	withStopContext(5*time.Second, func(ctx context.Context) { _, _ = explorer.Stop(ctx) })
+	withStopContext(runner.FinalizationTimeout, func(ctx context.Context) { _, _ = explorer.Stop(ctx) })
 	withStopContext(5*time.Second, func(ctx context.Context) { _, _ = recordReplay.StopRecording(ctx) })
 	withStopContext(5*time.Second, func(ctx context.Context) { _, _ = recordReplay.StopReplay(ctx) })
 	withStopContext(5*time.Second, api.StopPerformance)

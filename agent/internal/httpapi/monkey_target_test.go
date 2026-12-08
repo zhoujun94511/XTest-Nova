@@ -2,8 +2,11 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -58,6 +61,9 @@ type monkeyTargetExecutor struct{}
 func (monkeyTargetExecutor) Run(_ context.Context, name string, _ ...string) (string, error) {
 	if name == "wm" {
 		return "Physical size: 100x200", nil
+	}
+	if name == "dumpsys" {
+		return "SurfaceOrientation: 0", nil
 	}
 	return "", nil
 }
@@ -186,5 +192,56 @@ func TestExplorationStartPreparesTargetReplay(t *testing.T) {
 	}
 	if explorer.State().Running {
 		t.Fatal("missing target case started exploration")
+	}
+}
+
+func TestRejectedExplorationStartPreservesRunningPlan(t *testing.T) {
+	explorer := exploration.New(idleCapture{}, idleCapture{}, idleExecutor{})
+	t.Cleanup(func() { _, _ = explorer.Stop(context.Background()) })
+	root := t.TempDir()
+	value := recordreplay.Case{SchemaVersion: recordreplay.SchemaVersion, Name: "open", Task: "smoke", Package: "com.example.app", RecordedAt: time.Now().UTC(), Actions: []recordreplay.Action{{Type: "tap", Start: recordreplay.Point{X: .5, Y: .5}}}}
+	if err := value.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, value.Package, "Replay", "smoke", "open")
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "case.json"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	api := &API{runner: &fakeRunner{}, explorer: explorer, recordReplay: recordreplay.New(root, nil, monkeyTargetForeground{value.Package}, monkeyTargetExecutor{}, nil, nil)}
+	const request = `{"requestId":"exploration-a","package":"com.example.app","execute":true,"targetCases":[{"activity":".Feed","task":"smoke","case":"open"}]}`
+	submit := func(body string) int {
+		w := httptest.NewRecorder()
+		api.startExploration(w, httptest.NewRequest(http.MethodPost, "/v1/exploration/sessions", strings.NewReader(body)))
+		return w.Code
+	}
+	if code := submit(request); code != http.StatusAccepted {
+		t.Fatalf("initial start = %d", code)
+	}
+	plan := api.monkeyTarget
+	key := targetCaseKey(".Feed", "smoke", "open")
+	if plan == nil || plan.cases[key].Integrity != value.Integrity {
+		t.Fatal("first request did not bind the recorded case")
+	}
+	for _, tc := range []struct {
+		body   string
+		status int
+	}{
+		{`{"requestId":"exploration-b","package":"com.example.app","execute":true}`, http.StatusConflict},
+		{strings.Replace(request, `"execute":true`, `"execute":true,"seed":64`, 1), http.StatusConflict},
+		{request, http.StatusAccepted},
+	} {
+		if code := submit(tc.body); code != tc.status {
+			t.Fatalf("start %s = %d, want %d", tc.body, code, tc.status)
+		}
+		if api.monkeyTarget != plan || plan.cases[key].Integrity != value.Integrity || !explorer.State().Running {
+			t.Fatalf("existing target plan changed on %s", tc.body)
+		}
 	}
 }

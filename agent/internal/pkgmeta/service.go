@@ -14,12 +14,13 @@ import (
 	"time"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/platform"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/runner"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 const providerAuthority = "com.openatx.xtest.popup.metadata"
 const maxMetadataBytes = 1 << 20
 
-var packagePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$`)
 var classPattern = regexp.MustCompile(`^[A-Za-z_$][A-Za-z0-9_.$]*$`)
 
 type Service struct {
@@ -31,6 +32,8 @@ type Labels struct {
 	Chinese string `json:"zh"`
 	English string `json:"en"`
 }
+
+type ActivityMetadata = runner.ActivityMetadata
 
 type catalogEntry struct {
 	PackageName string `json:"packageName"`
@@ -66,6 +69,36 @@ func (s *Service) Activities(ctx context.Context, packageName string) ([]string,
 		return nil, errors.New("android PackageManager returned no activities")
 	}
 	return activities, nil
+}
+
+func (s *Service) ActivityMetadata(ctx context.Context, packageName string) ([]ActivityMetadata, error) {
+	output, err := s.read(ctx, "activity-metadata", packageName)
+	if err != nil {
+		return nil, err
+	}
+	var entries []ActivityMetadata
+	if err := json.Unmarshal(output, &entries); err != nil {
+		return nil, fmt.Errorf("decode Android activity metadata: %w", err)
+	}
+	seen := make(map[string]struct{}, len(entries))
+	result := make([]ActivityMetadata, 0, len(entries))
+	for _, entry := range entries {
+		name := strings.TrimSpace(entry.Name)
+		if name == "" || !classPattern.MatchString(name) {
+			return nil, errors.New("invalid activity metadata returned by Android PackageManager")
+		}
+		entry.Name = normalizeActivity(packageName, name)
+		if _, ok := seen[entry.Name]; ok {
+			continue
+		}
+		seen[entry.Name] = struct{}{}
+		result = append(result, entry)
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	if len(result) == 0 {
+		return nil, errors.New("android PackageManager returned no activity metadata")
+	}
+	return result, nil
 }
 
 func (s *Service) Icon(ctx context.Context, packageName string) ([]byte, error) {
@@ -106,7 +139,7 @@ func (s *Service) Catalog(ctx context.Context) (map[string]Labels, error) {
 	}
 	result := make(map[string]Labels, len(entries))
 	for _, entry := range entries {
-		if packagePattern.MatchString(entry.PackageName) {
+		if sessionpolicy.ValidPackage(entry.PackageName) {
 			entry.Chinese = strings.TrimSpace(entry.Chinese)
 			entry.English = strings.TrimSpace(entry.English)
 			result[entry.PackageName] = entry.Labels
@@ -116,7 +149,7 @@ func (s *Service) Catalog(ctx context.Context) (map[string]Labels, error) {
 }
 
 func (s *Service) read(ctx context.Context, operation, packageName string) ([]byte, error) {
-	if !packagePattern.MatchString(packageName) {
+	if !sessionpolicy.ValidPackage(packageName) {
 		return nil, errors.New("invalid android package name")
 	}
 	return s.readToken(ctx, operation, packageName)

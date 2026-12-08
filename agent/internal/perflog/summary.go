@@ -68,6 +68,8 @@ func newAccumulator() *accumulator {
 	return &accumulator{metrics: map[string]*metricAccumulator{}, quality: map[string]MetricQuality{}}
 }
 
+const maxMetricReservoirSamples = 16384
+
 func (a *accumulator) add(name string, value float64) {
 	metric := a.metrics[name]
 	if metric == nil {
@@ -76,7 +78,14 @@ func (a *accumulator) add(name string, value float64) {
 	}
 	metric.count++
 	metric.sum += value
-	metric.values = append(metric.values, value)
+	if len(metric.values) < maxMetricReservoirSamples {
+		metric.values = append(metric.values, value)
+	} else {
+		// Deterministic reservoir replacement bounds peak RAM on multi-day runs
+		// while preserving exact count, min, max, and sum.
+		slot := int((uint64(metric.count) * 2654435761) % uint64(maxMetricReservoirSamples))
+		metric.values[slot] = value
+	}
 	if value < metric.min {
 		metric.min = value
 	}
@@ -140,7 +149,9 @@ func (a *accumulator) Add(sample novasystem.Performance) {
 		}
 		a.lastNetworkRateSample = sample.Network.RateSampledAt
 	}
-	a.add("battery_temperature_c", sample.Battery.Temperature)
+	if sample.Battery.Temperature != nil {
+		a.add("battery_temperature_c", *sample.Battery.Temperature)
+	}
 	a.add("collection_duration_ms", float64(sample.CollectionDurationMillis))
 }
 

@@ -3,7 +3,13 @@ package exploration
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/zhoujun94511/xtest-nova/agent/internal/sessionpolicy"
 )
 
 const (
@@ -19,64 +25,226 @@ const (
 
 type adScene struct{ Type, Phase string }
 
-var adMarkers = []string{"advertisement", "sponsored", "skip ad", "close ad", "广告", "跳过广告"}
-var explicitInAppAdDismissText = []string{"skip ad", "close ad", "关闭广告", "跳过广告", "interstitial close"}
-var explicitInAppAdDismissResources = []string{"interstitial_close", "ad_close", "close_ad"}
-var adActivityMarkers = []string{
-	"com.google.android.gms.ads.adactivity", "com.facebook.ads.", "com.bytedance.sdk.openadsdk.activity.", "com.qq.e.ads.",
-	"com.applovin.adview.", "com.unity3d.services.ads.adunit.", "com.ironsource.sdk.controller.",
-	"com.inmobi.ads.rendering.", "com.mbridge.msdk.", "com.vungle.ads.", "com.chartboost.sdk.",
-	"com.sigmob.sdk.", "sg.bigo.ads.", "com.huawei.openalliance.ad.", "com.miui.systemadsolution.",
-	"com.kwad.sdk.", "com.baidu.mobads.", "com.anythink.", "com.tradplus.", "com.fyber.",
-	"com.digitalturbine.", "com.smaato.", "com.moloco.sdk.", "com.yandex.mobile.ads.",
-}
-var adRewardMarkers = []string{"rewarded", "reward video", "earn reward", "watch video", "lose reward", "奖励视频", "观看视频", "获得奖励", "放弃奖励"}
-var adPlayableMarkers = []string{"play now", "try now", "试玩", "立即试玩", "立即游玩"}
-var adAppOpenMarkers = []string{"continue to app", "continue to application", "继续打开应用", "进入应用"}
-var adConfirmMarkers = []string{"lose reward", "give up reward", "continue watching", "放弃奖励", "继续观看", "确认退出", "仍要退出"}
-var adEndCardMarkers = []string{"install now", "download now", "get app", "open app", "立即安装", "立即下载", "打开应用"}
-var adExitTargets = []string{"give up", "exit", "leave", "close anyway", "放弃", "退出", "仍要退出", "确认退出", "关闭广告"}
-var adDismissText = append([]string{}, dismissTargets...)
+const adCandidateCooldown = 5 * time.Minute
+const maxRejectedAdCandidates = 32
 
-func init() {
-	adDismissText = append(adDismissText, "close and continue to app", "关闭广告并继续打开应用")
+type rejectedAdCandidate struct {
+	activity string
+	scene    adScene
+	action   Action
+	until    time.Time
+}
+
+type adCandidateFilter struct {
+	rejected []rejectedAdCandidate
+	activity string
+	scene    adScene
+	now      time.Time
+}
+
+func (f adCandidateFilter) allows(n specialNode) bool {
+	for _, entry := range f.rejected {
+		if entry.activity != f.activity || entry.scene != f.scene || !f.now.Before(entry.until) {
+			continue
+		}
+		a := &entry.action
+		if n.Class != a.Class || n.ResourceID != a.ResourceID || n.Text != a.Text {
+			continue
+		}
+		bounds, ok := parseBounds(n.Bounds)
+		if ok && bounds == a.Bounds && n.Description == a.Description {
+			return false
+		}
+	}
+	return true
+}
+
+func (l *runLoop) rejectAdCandidate(activity string, scene adScene, action Action, now time.Time) {
+	if scene.Phase == adPhaseClose {
+		// The inspector promotes waiting_close to close_ready after selecting a tap.
+		scene.Phase = adPhaseWaiting
+	}
+	if action.Description == "explicit ad dismiss control" || action.Description == "top-corner ad dismiss control" {
+		action.Description = ""
+	}
+	if len(l.rejectedAdCandidates) == maxRejectedAdCandidates {
+		copy(l.rejectedAdCandidates, l.rejectedAdCandidates[1:])
+		l.rejectedAdCandidates = l.rejectedAdCandidates[:maxRejectedAdCandidates-1]
+	}
+	l.rejectedAdCandidates = append(l.rejectedAdCandidates, rejectedAdCandidate{activity, scene, action, now.Add(adCandidateCooldown)})
+}
+
+var adDismissResource = regexp.MustCompile(`(?:^|[^a-z0-9])(?:interstitial_close|ad_close|close_ad)(?:$|[^a-z0-9]|button|btn|icon)`)
+var adLaunchURI = regexp.MustCompile(`(?i)(?:https?|market)(?::|%3a)(?:/|%2f){2}|intent(?::|%3a|;scheme=|%3bscheme%3d)`)
+
+var adContentASCIIWords = []string{
+	"advertisement", "advertisements", "sponsored",
+	"anuncio", "anuncios", "publicite", "werbung",
+	"iklan", "patrocinado", "sponsorise", "gesponsert", "bersponsor", "quang cao",
+}
+var adContentNonASCIIWords = []string{
+	"anúncio", "anúncios", "publicité", "sponsorisé", "quảng cáo",
+}
+var adContentNonASCIISubstrings = []string{
+	"广告", "廣告", "広告", "광고", "โฆษณา", "реклама", "إعلان",
+}
+var adDismissASCIIWords = []string{
+	"close ad", "close ads", "close advertisement", "close advertisements",
+	"skip ad", "skip ads", "skip advertisement", "skip advertisements",
+}
+var adDismissNonASCIISubstrings = []string{
+	"关闭广告", "跳过广告", "關閉廣告", "跳過廣告", "広告を閉じる", "광고 닫기", "광고닫기",
+	"ปิดโฆษณา", "đóng quảng cáo", "закрыть рекламу", "إغلاق الإعلان",
+}
+
+func isWordBoundaryChar(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsNumber(r)
+}
+
+func containsWholeWord(haystack, word string) bool {
+	if len(word) == 0 || len(haystack) < len(word) {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(haystack[offset:], word)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(word)
+		leftOK := start == 0
+		if !leftOK {
+			r, _ := utf8.DecodeLastRuneInString(haystack[:start])
+			leftOK = isWordBoundaryChar(r)
+		}
+		rightOK := end == len(haystack)
+		if !rightOK {
+			r, _ := utf8.DecodeRuneInString(haystack[end:])
+			rightOK = isWordBoundaryChar(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+		if offset >= len(haystack) {
+			return false
+		}
+	}
+}
+
+func matchesAdDismissLabel(page string) bool {
+	if page == "" {
+		return false
+	}
+	norm := normalizeSpecial(page)
+	for _, phrase := range adDismissASCIIWords {
+		if containsWholeWord(norm, phrase) {
+			return true
+		}
+	}
+	if isASCIIOnly(norm) {
+		return false
+	}
+	for _, sub := range adDismissNonASCIISubstrings {
+		if strings.Contains(norm, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func adLaunchNode(node specialNode) bool {
+	return adLaunchURI.MatchString(node.Text) || adLaunchURI.MatchString(node.Description) || adLaunchURI.MatchString(node.ResourceID)
+}
+
+func hasAdContentEvidence(page string) bool {
+	if page == "" {
+		return false
+	}
+	norm := normalizeSpecial(page)
+	for _, word := range adContentASCIIWords {
+		if containsWholeWord(norm, word) {
+			return true
+		}
+	}
+	if matchesAdDismissLabel(norm) {
+		return true
+	}
+	if isASCIIOnly(norm) {
+		return false
+	}
+	for _, word := range adContentNonASCIIWords {
+		if containsWholeWord(norm, word) {
+			return true
+		}
+	}
+	for _, sub := range adContentNonASCIISubstrings {
+		if strings.Contains(norm, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func inAppAdDismiss(nodes []specialNode, foreground, pageText string, filter adCandidateFilter) (Action, bool) {
+	if !hasAdContentEvidence(pageText) {
+		return Action{}, false
+	}
+	return findSpecialNodeAction(nodes, foreground, func(node specialNode) bool {
+		return !adLaunchNode(node) && isExplicitInAppAdDismiss(normalizeSpecial(firstNonEmpty(node.Text, node.Description)), resourceEntry(node.ResourceID)) && filter.allows(node)
+	})
+}
+
+func isExplicitInAppAdDismiss(label, resource string) bool {
+	return matchesAdDismissLabel(label) || strings.Contains(label, "interstitial close") || adDismissResource.MatchString(resource)
 }
 
 func classifyAdScene(activity, pageText string) adScene {
-	activity, pageText = normalizeSpecial(activity), normalizeSpecial(pageText)
+	lex := activeLexicon()
+	activity, pageText = activitySimpleName(activity), normalizeSpecial(pageText)
 	scene := adScene{Type: adTypeInterstitial, Phase: adPhaseWaiting}
 	switch {
-	case containsAny(pageText, adAppOpenMarkers) || strings.Contains(activity, "appopen") || strings.Contains(activity, "splash"):
+	case containsAny(pageText, lex.adAppOpenMarkers) || strings.Contains(activity, "appopen") || strings.Contains(activity, "splash"):
 		scene.Type = adTypeAppOpen
-	case containsAny(pageText, adRewardMarkers) || strings.Contains(activity, "reward"):
+	case containsAny(pageText, lex.adRewardMarkers) || strings.Contains(activity, "reward"):
 		scene.Type = adTypeRewarded
-	case containsAny(pageText, adPlayableMarkers) || strings.Contains(activity, "playable"):
+	case containsAny(pageText, lex.adPlayableMarkers) || strings.Contains(activity, "playable"):
 		scene.Type = adTypePlayable
 	}
 	switch {
-	case containsAny(pageText, adConfirmMarkers):
+	case containsAny(pageText, lex.adConfirmMarkers):
 		scene.Phase = adPhaseConfirm
-	case containsAny(pageText, adEndCardMarkers) && !containsAny(pageText, adAppOpenMarkers):
+	case containsAny(pageText, lex.adEndCardMarkers) && !containsAny(pageText, lex.adAppOpenMarkers):
 		scene.Phase = adPhaseEndCard
-	case containsAny(pageText, adDismissText) || containsAny(pageText, dismissResourceFragments):
-		scene.Phase = adPhaseClose
 	}
 	return scene
 }
 
 func isEmbeddedAdContainer(resourceID, description, className string) bool {
-	value := normalizeSpecial(strings.Join([]string{resourceID, description, className}, " "))
-	markers := []string{"advertisement-card", "ad_iframe", "native_ad", "nativead", "banner_ad", "bannerad", "ad_container", "adcontainer", "ad_view", "adview", ":id/ad_", "/id/ad_"}
-	return containsAny(value, markers)
+	entry := resourceEntry(resourceID)
+	value := normalizeSpecial(strings.Join([]string{entry, description, classSimpleName(className)}, " "))
+	markers := []string{"advertisement-card", "ad_iframe", "native_ad", "nativead", "banner_ad", "bannerad", "ad_container", "adcontainer", "ad_view", "adview"}
+	return strings.HasPrefix(entry, "ad_") || containsAny(value, markers)
 }
 
 func isAdDismissControl(label, resourceID string) bool {
-	value := normalizeSpecial(label + " " + resourceID)
-	return matchesSpecialTarget(value, adDismissText) || containsAny(value, dismissResourceFragments)
+	lex := activeLexicon()
+	value := normalizeSpecial(label + " " + resourceEntry(resourceID))
+	return lex.adDismissMatcher.matchesSpecial(value) || containsAny(value, lex.dismissResourceFragments)
 }
 
 func isKnownAdActivity(activity string) bool {
-	return containsAny(normalizeSpecial(activity), adActivityMarkers)
+	class := sessionpolicy.Canonical(strings.ToLower(strings.TrimSpace(activity)))
+	if _, componentClass, ok := strings.Cut(class, "/"); ok {
+		class = componentClass
+	}
+	for _, marker := range activeLexicon().adActivityMarkers {
+		if class == marker || (strings.HasSuffix(marker, ".") && strings.HasPrefix(class, marker)) {
+			return true
+		}
+	}
+	return false
 }
 
 func specialBackAction(kind, foreground, pageText string) Action {
@@ -84,26 +252,72 @@ func specialBackAction(kind, foreground, pageText string) Action {
 	return Action{ID: hex.EncodeToString(sum[:8]), Type: "back", Description: "bounded " + kind + " fallback", SpecialKind: kind, Policy: policyDismiss, Recovery: true}
 }
 
-func findExplicitAdDismissAction(nodes []specialNode, foreground, phase string) (Action, bool) {
-	targets := adDismissText
-	if phase == adPhaseConfirm {
-		targets = adExitTargets
+// A web dialog can expose both its confirmation buttons and the underlying
+// creative's close control in a single accessibility window. Use the smallest
+// visible container that groups a dismiss choice with a continue choice.
+func adConfirmationChoices(nodes []specialNode, foreground string) []specialNode {
+	var choices []specialNode
+	smallest := int(^uint(0) >> 1)
+	for _, n := range nodes {
+		if len(n.Children) < 2 || n.Visible == "false" || (n.Package != "" && n.Package != foreground) {
+			continue
+		}
+		bounds, ok := parseBounds(n.Bounds)
+		if !ok {
+			continue
+		}
+		area := (bounds.Right - bounds.Left) * (bounds.Bottom - bounds.Top)
+		if area >= smallest {
+			continue
+		}
+		var exits []specialNode
+		stay := false
+		lex := activeLexicon()
+		for _, child := range n.Children {
+			if child.Visible == "false" || child.Enabled == "false" {
+				continue
+			}
+			label := normalizeSpecial(firstNonEmpty(child.Text, child.Description))
+			if oneOf(label, lex.adConfirmExitLabels...) {
+				exits = append(exits, child)
+			} else if oneOf(label, lex.adConfirmStayLabels...) {
+				stay = true
+			}
+		}
+		if stay && len(exits) > 0 {
+			choices, smallest = exits, area
+		}
 	}
-	viewport, viewportOK := specialViewport(nodes, foreground)
+	return choices
+}
+
+func findExplicitAdDismissAction(nodes []specialNode, foreground, phase string, filter adCandidateFilter) (Action, bool) {
+	lex := activeLexicon()
+	allNodes := nodes
+	targets := lex.adDismissText
+	if phase == adPhaseConfirm {
+		targets = lex.adExitTargets
+		if choices := adConfirmationChoices(nodes, foreground); len(choices) > 0 {
+			nodes = choices
+			targets = append(append([]string(nil), lex.adConfirmExitLabels...), targets...)
+		}
+	}
+	viewport, viewportOK := specialViewport(allNodes, foreground)
 	bestArea, bestScore := int(^uint(0)>>1), -1
 	var best specialNode
 	for _, node := range nodes {
-		if node.Package != "" && foreground != "" && node.Package != foreground || node.Enabled == "false" || node.Visible == "false" || node.Password == "true" {
+		if node.Package != "" && foreground != "" && node.Package != foreground || node.Enabled == "false" || node.Visible == "false" || node.Password == "true" || adLaunchNode(node) {
 			continue
 		}
 		bounds, ok := parseBounds(node.Bounds)
 		if !ok {
 			continue
 		}
-		label := normalizeSpecial(strings.Join([]string{node.Text, node.Description, node.ResourceID}, " "))
-		resourceMatch := containsAny(normalizeSpecial(node.ResourceID), dismissResourceFragments)
+		entry := resourceEntry(node.ResourceID)
+		label := normalizeSpecial(strings.Join([]string{node.Text, node.Description, entry}, " "))
+		resourceMatch := containsAny(entry, lex.dismissResourceFragments)
 		textMatch := matchesSpecialTarget(label, targets)
-		if !textMatch && !resourceMatch {
+		if !textMatch && !resourceMatch || !filter.allows(node) {
 			continue
 		}
 		area := (bounds.Right - bounds.Left) * (bounds.Bottom - bounds.Top)
@@ -134,14 +348,14 @@ func findExplicitAdDismissAction(nodes []specialNode, foreground, phase string) 
 	x, y := bounds.Center()
 	// Web ads often expose the whole close bar as a non-clickable accessibility
 	// node while the actual X is its rightmost square.
-	if strings.Contains(normalizeSpecial(best.ResourceID), "close") && bounds.Right-bounds.Left > 2*(bounds.Bottom-bounds.Top) {
+	if strings.Contains(resourceEntry(best.ResourceID), "close") && bounds.Right-bounds.Left > 2*(bounds.Bottom-bounds.Top) {
 		x = bounds.Right - (bounds.Bottom-bounds.Top)/2
 	}
 	sum := sha256.Sum256([]byte(strings.Join([]string{"ad-explicit", foreground, best.ResourceID, best.Text, best.Bounds}, "|")))
 	return Action{ID: hex.EncodeToString(sum[:8]), Type: "tap", X: x, Y: y, Text: best.Text, Description: firstNonEmpty(best.Description, "explicit ad dismiss control"), ResourceID: best.ResourceID, Class: best.Class, Bounds: bounds}, true
 }
 
-func findAdCornerAction(nodes []specialNode, foreground string) (Action, bool) {
+func findAdCornerAction(nodes []specialNode, foreground string, filter adCandidateFilter) (Action, bool) {
 	viewport, ok := specialViewport(nodes, foreground)
 	if !ok || viewport.Right-viewport.Left < 400 || viewport.Bottom-viewport.Top < 600 {
 		return Action{}, false
@@ -168,9 +382,23 @@ func findAdCornerAction(nodes []specialNode, foreground string) (Action, bool) {
 			continue
 		}
 		label := normalizeSpecial(firstNonEmpty(node.Text, node.Description))
-		resource := normalizeSpecial(node.ResourceID)
+		if adLaunchNode(node) || !filter.allows(node) {
+			continue
+		}
+		lex := activeLexicon()
+		resource := resourceEntry(node.ResourceID)
+		resourceExplicit := containsAny(resource, lex.dismissResourceFragments)
+		if label != "" && !matchesSpecialTarget(label, lex.adDismissText) && !resourceExplicit {
+			continue
+		}
+		// Generic top-corner surfaces are often the ad creative itself.
+		// Keep unlabeled coordinate fallback for image/button controls or
+		// an explicit dismiss resource only.
+		if label == "" && !resourceExplicit && !cornerDismissClass(node.Class) {
+			continue
+		}
 		score := 10
-		if matchesSpecialTarget(label, adDismissText) || containsAny(resource, dismissResourceFragments) {
+		if matchesSpecialTarget(label, lex.adDismissText) || resourceExplicit {
 			score += 100
 		}
 		if label == "" {
@@ -192,32 +420,97 @@ func findAdCornerAction(nodes []specialNode, foreground string) (Action, bool) {
 	return Action{ID: hex.EncodeToString(sum[:8]), Type: "tap", X: x, Y: y, Text: best.Text, Description: firstNonEmpty(best.Description, "top-corner ad dismiss control"), ResourceID: best.ResourceID, Class: best.Class, Bounds: bounds}, true
 }
 
-func adPostWaitCornerAction(nodes []specialNode, foreground string) (Action, bool) {
+func cornerDismissClass(className string) bool {
+	name := strings.ToLower(strings.TrimSpace(className))
+	return strings.Contains(name, "imageview") || strings.Contains(name, "imagebutton") || strings.HasSuffix(name, "button")
+}
+
+// findDelayedAdCornerNode locates a compact top-corner WebView/icon node
+// (including non-clickable SVG/icon-font glyphs such as >| or X) inside a known
+// full-screen ad Activity after Back has already failed to dismiss the creative.
+func findDelayedAdCornerNode(hierarchy, foreground string, filter adCandidateFilter) (Action, bool) {
+	nodes, err := visibleSpecialNodes(hierarchy)
+	if err != nil {
+		return Action{}, false
+	}
 	viewport, ok := specialViewport(nodes, foreground)
-	if !ok {
+	if !ok || viewport.Right-viewport.Left < 400 || viewport.Bottom-viewport.Top < 600 {
 		return Action{}, false
 	}
 	width, height := viewport.Right-viewport.Left, viewport.Bottom-viewport.Top
-	if width < 400 || height < 600 {
+	maxW, maxH := width/5, height/10
+	bestScore := -1
+	bestArea := int(^uint(0) >> 1)
+	var best specialNode
+	for _, node := range nodes {
+		if node.Package != "" && foreground != "" && node.Package != foreground {
+			continue
+		}
+		if node.Enabled == "false" || node.Visible == "false" || node.Password == "true" || strings.EqualFold(node.Class, "android.webkit.WebView") {
+			continue
+		}
+		if adLaunchNode(node) || !filter.allows(node) {
+			continue
+		}
+		bounds, valid := parseBounds(node.Bounds)
+		if !valid {
+			continue
+		}
+		w, h := bounds.Right-bounds.Left, bounds.Bottom-bounds.Top
+		if w < 36 || h < 36 || w > maxW || h > maxH {
+			continue
+		}
+		x, y := bounds.Center()
+		// Must sit in the top-left or top-right corner band.
+		if y > viewport.Top+height/5 || (x > viewport.Left+width/4 && x < viewport.Right-width/4) {
+			continue
+		}
+		lex := activeLexicon()
+		label := normalizeSpecial(firstNonEmpty(node.Text, node.Description))
+		if containsAny(label, lex.adEndCardMarkers) || strings.Contains(label, "install") || strings.Contains(label, "download") {
+			continue
+		}
+		// Accept empty icon nodes, explicit dismiss labels, or compact 1-2 char
+		// icon-font glyphs (e.g., X, ×, >|, single-glyph skip icons).
+		runeCount := len([]rune(strings.TrimSpace(node.Text)))
+		if label != "" && !matchesSpecialTarget(label, lex.adDismissText) && runeCount > 2 {
+			continue
+		}
+		area := w * h
+		score := 10
+		if matchesSpecialTarget(label, lex.adDismissText) || containsAny(resourceEntry(node.ResourceID), lex.dismissResourceFragments) {
+			score += 100
+		}
+		if w <= h*2 && h <= w*2 {
+			score += 30 // square-ish icon button
+		}
+		if runeCount == 1 {
+			score += 20
+		}
+		if score > bestScore || (score == bestScore && area < bestArea) {
+			bestScore, bestArea, best = score, area, node
+		}
+	}
+	if bestScore < 0 {
 		return Action{}, false
 	}
-	insetX := width / 14
-	if insetX < 36 {
-		insetX = 36
-	}
-	insetY := height * 7 / 100
-	if insetY < 96 {
-		insetY = 96
-	}
-	if insetY > 180 {
-		insetY = 180
-	}
-	sum := sha256.Sum256([]byte("ad-post-wait-corner|" + foreground))
+	bounds, _ := parseBounds(best.Bounds)
+	x, y := bounds.Center()
+	sum := sha256.Sum256([]byte(strings.Join([]string{"ad-delayed-corner", foreground, best.ResourceID, best.Class, best.Bounds}, "|")))
 	return Action{
-		ID: hex.EncodeToString(sum[:8]), Type: "tap",
-		X: viewport.Right - insetX, Y: viewport.Top + insetY,
-		Description: "full-screen ad corner after the countdown",
-		SpecialKind: "ad", Policy: policyDismiss, Recovery: true,
+		ID:                hex.EncodeToString(sum[:8]),
+		Type:              "tap",
+		X:                 x,
+		Y:                 y,
+		Text:              best.Text,
+		Description:       firstNonEmpty(best.Description, "delayed top-corner ad dismiss icon"),
+		ResourceID:        best.ResourceID,
+		Class:             best.Class,
+		Bounds:            bounds,
+		SpecialKind:       "ad",
+		Policy:            policyDismiss,
+		Recovery:          true,
+		AdCandidateSource: "delayed_corner_icon",
 	}, true
 }
 
@@ -245,11 +538,12 @@ func onScreenSpecialNodes(nodes []specialNode, foreground string) []specialNode 
 }
 
 func loadFailureAction(nodes []specialNode, foreground string) (Action, bool) {
+	lex := activeLexicon()
 	visible := onScreenSpecialNodes(nodes, foreground)
-	if !containsAny(specialPageText(visible, foreground), loadFailureMarkers) {
+	if !lex.loadFailureMatcher.contains(specialPageText(visible, foreground)) {
 		return Action{}, false
 	}
-	return findSpecialAction(visible, foreground, loadRetryTargets, nil)
+	return findSpecialAction(visible, foreground, lex.loadRetryTargets, nil)
 }
 
 func specialViewport(nodes []specialNode, foreground string) (Bounds, bool) {

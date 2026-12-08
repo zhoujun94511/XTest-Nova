@@ -102,6 +102,19 @@ func TestSnapshotRejectsEmptyAndMalformedTrees(t *testing.T) {
 	}
 }
 
+func TestRootlessWindowIsAvailableHierarchy(t *testing.T) {
+	const document = `<hierarchy><window window-id="7" window-has-root="false"/></hierarchy>`
+	for _, parse := range []func(string, []byte) (Snapshot, error){providerSnapshot, snapshot} {
+		result, err := parse("test", []byte(document))
+		if err != nil || result.XML != document || result.Nodes != 0 {
+			t.Fatalf("result=%+v error=%v", result, err)
+		}
+		if _, err := parse("test", []byte(`<hierarchy><window window-has-root="true"/></hierarchy>`)); err == nil {
+			t.Fatal("invalid missing-root observation accepted")
+		}
+	}
+}
+
 func TestProviderSnapshotUsesLightweightValidation(t *testing.T) {
 	value, err := providerSnapshot("test", []byte(`<?xml version="1.0"?><hierarchy><node class="View"><node></node></node></hierarchy>`))
 	if err != nil {
@@ -240,9 +253,11 @@ func TestConfigureNovaRequiresLoopback(t *testing.T) {
 }
 
 type novaExecutor struct {
-	started   chan struct{}
-	startOnce sync.Once
-	forceStop string
+	mu             sync.Mutex
+	started        chan struct{}
+	startOnce      sync.Once
+	forceStop      string
+	instrumentArgs []string
 }
 
 func (e *novaExecutor) Run(ctx context.Context, name string, args ...string) (string, error) {
@@ -250,6 +265,9 @@ func (e *novaExecutor) Run(ctx context.Context, name string, args ...string) (st
 		return "package:/data/app/base.apk", nil
 	}
 	if name == "am" && len(args) > 0 && args[0] == "instrument" {
+		e.mu.Lock()
+		e.instrumentArgs = append([]string(nil), args...)
+		e.mu.Unlock()
 		e.startOnce.Do(func() { close(e.started) })
 		<-ctx.Done()
 		return "", ctx.Err()
@@ -389,63 +407,30 @@ func TestShadowModeUsesTransientNovaAfterPrimaryCapture(t *testing.T) {
 	}
 }
 
-type restartExecutor struct {
-	mu            sync.Mutex
-	instruments   int
-	firstStarted  chan struct{}
-	secondStarted chan struct{}
-	releaseFirst  chan struct{}
-}
-
-func (e *restartExecutor) Run(ctx context.Context, name string, args ...string) (string, error) {
-	if name == "pm" {
-		return "package:/data/app/uiautomator.apk", nil
-	}
-	if name == "am" && len(args) > 0 && args[0] == "force-stop" {
-		return "", nil
-	}
-	if name == "am" && len(args) > 0 && args[0] == "instrument" {
-		e.mu.Lock()
-		e.instruments++
-		call := e.instruments
-		e.mu.Unlock()
-		if call == 1 {
-			close(e.firstStarted)
-			<-ctx.Done()
-			<-e.releaseFirst
-			return "", ctx.Err()
-		}
-		close(e.secondStarted)
-		<-ctx.Done()
-		return "", ctx.Err()
-	}
-	return "", nil
-}
-
-func (*restartExecutor) RunBytes(context.Context, string, ...string) ([]byte, error) {
-	return nil, nil
-}
-
 func TestOldInstrumentationExitDoesNotClearRestartedState(t *testing.T) {
-	executor := &restartExecutor{
-		firstStarted:  make(chan struct{}),
-		secondStarted: make(chan struct{}),
-		releaseFirst:  make(chan struct{}),
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	manager := NewWithProviders(&novaExecutor{started: make(chan struct{})}, time.Second)
+	if err := manager.ConfigureNova("nova", server.Listener.Addr().String()); err != nil {
+		t.Fatal(err)
 	}
-	manager := New(executor, 100*time.Millisecond, true)
 	if err := manager.Start(); err != nil {
 		t.Fatal(err)
 	}
-	<-executor.firstStarted
+	manager.mu.Lock()
+	oldGeneration := manager.generation
+	manager.mu.Unlock()
 	if err := manager.Stop(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := manager.Start(); err != nil {
 		t.Fatal(err)
 	}
-	<-executor.secondStarted
-	close(executor.releaseFirst)
-	time.Sleep(20 * time.Millisecond)
+	// Deliver the old worker's exit at exactly the point the regression
+	// guards: after a new instrumentation session has finished starting.
+	manager.instrumentationExited(oldGeneration)
 
 	manager.mu.Lock()
 	running, owned := manager.running, manager.owned
@@ -531,5 +516,41 @@ func TestLegacyInstrumentationIsDisabledByDefault(t *testing.T) {
 	}
 	if len(manager.baseProviders) != 1 || manager.baseProviders[0].Name() != "system-dump" {
 		t.Fatalf("default providers = %#v, want only system-dump", manager.baseProviders)
+	}
+}
+
+func TestStartNovaPropagatesLexiconPath(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`<hierarchy />`))
+	}))
+	defer server.Close()
+	executor := &novaExecutor{started: make(chan struct{})}
+	manager := NewWithProviders(executor, time.Second, &fakeHierarchyProvider{name: "system", err: errors.New("unused")})
+	manager.SetLexiconPath(" /data/local/tmp/custom-vision-lexicon.json ")
+	if err := manager.ConfigureNova("nova", server.Listener.Addr().String()); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Start(); err != nil {
+		t.Fatal(err)
+	}
+	<-executor.started
+	defer func() { _ = manager.Stop(context.Background()) }()
+
+	executor.mu.Lock()
+	args := append([]string(nil), executor.instrumentArgs...)
+	executor.mu.Unlock()
+	found := false
+	for i := 0; i+2 < len(args); i++ {
+		if args[i] == "-e" && args[i+1] == "lexiconPath" && args[i+2] == "/data/local/tmp/custom-vision-lexicon.json" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected -e lexiconPath /data/local/tmp/custom-vision-lexicon.json in am instrument args, got %v", args)
 	}
 }

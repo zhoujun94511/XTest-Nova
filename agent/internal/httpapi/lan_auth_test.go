@@ -126,7 +126,8 @@ func TestLANAuthProtectsPrimaryMediaAndLimitsPublicResources(t *testing.T) {
 	for _, path := range []string{
 		"/screenshot", "/takeScreenshot", "/packages/com.example/icon",
 		"/raw/sdcard/image.png", "/archive/sdcard/results", "/scrcpy/screen/normal",
-		"/assets/js/terminal.js", "/terminal.js", "/static/media/private.png",
+		"/assets/js/terminal.js", "/terminal.js",
+		"/assets/css/terminal.css", "/terminal.css", "/static/media/private.png",
 	} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))

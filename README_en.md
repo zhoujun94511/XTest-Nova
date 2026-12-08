@@ -19,6 +19,8 @@
 
 ## Overview
 
+XTest Nova targets Android apps in general, following Android Monkey's application-independent approach. The caller supplies the target package. The Go explorer and Java Runner choose actions using the observed foreground window, UI hierarchy, action outcomes, and exploration history. Each exploration rule should have a clear trigger that applies across apps. App-specific activities, view IDs, labels, coordinates, and media belong in test inputs or reproduction evidence.
+
 XTest Nova puts exploration, Monkey, record/replay, performance capture, and remote control inside a single Agent on the phone. After you push it to a device, drive it from a browser or the HTTP API. Screenshots, logs, and performance data stay on the device, grouped by target app.
 
 One device, one Agent. Access defaults to a local ADB forward. Direct LAN access requires authentication, as documented below.
@@ -168,17 +170,83 @@ Run the command once per device. If you omit a local port, ADB assigns a free ho
 
 After deploy, open the printed URL in a desktop browser, for example `http://127.0.0.1:7912/`. The on-device service listens on loopback only, so an `adb forward` is required. `deploy.ps1` sets that up for you.
 
-Common on-device commands:
+Common on-device commands. `version`, `server`, and `popup` act on the local process or overlay. Every other command talks to `127.0.0.1:7912` on the device, so run `server -d` first. Put `--json` before the subcommand to print the API JSON with the owner token removed.
 
 ```text
+# Start in the background, install the runtime, show the overlay, and listen only on 127.0.0.1:7912
 adb shell /data/local/tmp/xtest-nova-agent server -d
+
+# Install the same runtime without showing the overlay
+adb shell /data/local/tmp/xtest-nova-agent server -d --no-popup
+
+# Stop the Agent. Only --stop matters; -d is ignored. Success when no process exists
 adb shell /data/local/tmp/xtest-nova-agent server -d --stop
-adb shell /data/local/tmp/xtest-nova-agent monkey status
-adb shell /data/local/tmp/xtest-nova-agent monkey stop
+
+# Print the binary version. This does not need the server
 adb shell /data/local/tmp/xtest-nova-agent version
+
+# Reinstall and show the overlay after it was force-stopped or Companion was removed. A normal server -d does not need this
+adb shell /data/local/tmp/xtest-nova-agent popup start
+# Package name, install state, and whether the overlay service is running
+adb shell /data/local/tmp/xtest-nova-agent popup status
+# Uninstall the overlay. Success when it is already absent
+adb shell /data/local/tmp/xtest-nova-agent popup uninstall
+
+# Health of 127.0.0.1:7912, device identity, and the foreground package
+adb shell /data/local/tmp/xtest-nova-agent doctor
+adb shell /data/local/tmp/xtest-nova-agent device
+adb shell /data/local/tmp/xtest-nova-agent foreground
+
+# List apps, inspect one package, or launch it through its launcher entry
+adb shell /data/local/tmp/xtest-nova-agent apps list
+adb shell /data/local/tmp/xtest-nova-agent apps info <package>
+adb shell /data/local/tmp/xtest-nova-agent apps launch <package>
+
+# Start a traversal. --package and --duration are required; values under 60 seconds run for 60, and the maximum is 604800
+# Omit --engine, or pass exploration, for Go exploration. runner selects the Java Runner
+adb shell /data/local/tmp/xtest-nova-agent monkey start --package <package> --duration 60 --engine exploration
+# Query the current job. Add --engine runner or --engine exploration to select one; omit it for the current session
+adb shell /data/local/tmp/xtest-nova-agent monkey status
+# Stop only the current job. The Agent stays up and artifacts stay on disk
+adb shell /data/local/tmp/xtest-nova-agent monkey stop
+# Print the pass / fail / not-run verdict for this run
+adb shell /data/local/tmp/xtest-nova-agent monkey report
+
+# Preview actionable controls without tapping
+adb shell /data/local/tmp/xtest-nova-agent explore preview --package <package>
+# Without --execute this still only previews. With --execute it runs using the same throttle, render, battery, and activity-scope options as monkey
+adb shell /data/local/tmp/xtest-nova-agent explore start --package <package> --duration 60 --execute
+adb shell /data/local/tmp/xtest-nova-agent explore status
+adb shell /data/local/tmp/xtest-nova-agent explore stop
+
+# Start a recording. --package and --name are required; --task is optional
+adb shell /data/local/tmp/xtest-nova-agent record start --package <package> --name <case-name>
+adb shell /data/local/tmp/xtest-nova-agent record status
+adb shell /data/local/tmp/xtest-nova-agent record stop
+# List recorded cases. Add --package <package> to filter
+adb shell /data/local/tmp/xtest-nova-agent record cases
+
+# Replay a signed case. It does not start without --execute
+adb shell /data/local/tmp/xtest-nova-agent replay start --package <package> --name <case-name> --execute
+adb shell /data/local/tmp/xtest-nova-agent replay status
+adb shell /data/local/tmp/xtest-nova-agent replay stop
+
+# Collect performance for one app. start accepts only --package
+adb shell /data/local/tmp/xtest-nova-agent perf start --package <package>
+adb shell /data/local/tmp/xtest-nova-agent perf status
+adb shell /data/local/tmp/xtest-nova-agent perf stop
+
+# Write the current screen to a PNG under /data/local/tmp, /sdcard, or /storage/emulated/0
+adb shell /data/local/tmp/xtest-nova-agent screenshot /sdcard/xtest-nova-screen.png
+# List sessions under /sdcard/xtest-nova. Add --package <package> to filter
+adb shell /data/local/tmp/xtest-nova-agent artifacts
+# Zip an allowed directory and write the archive to another allowed path
+adb shell /data/local/tmp/xtest-nova-agent pull /sdcard/xtest-nova /sdcard/xtest-nova.zip
 ```
 
-`server -d` installs missing components and shows the overlay. If “Display over other apps” is not granted, the system list opens; choose XTest Nova, enable the switch, and the overlay starts without another deploy. OS-family differences are in [overlay permission](docs/reference/overlay-permission.md). `monkey stop` ends the current job only. It does not shut down the Agent or delete artifacts.
+`monkey start` and `explore start --execute` also accept `--throttle <ms>` (default 500; 100–60000 for Go exploration, 50–60000 for `--engine runner`), `--render off|bounded|continuous` (default `bounded`), `--min-battery <percent>` (default 15; `0` disables the low-battery stop), `--activity-mode none|allowlist|blocklist`, `--activities <comma-separated activities>`, `--control-blacklist <comma-separated fragments>`, and `--target-cases <Activity=task/case>` (separate entries with semicolons). `allowlist` and `blocklist` require `--activities`.
+
+`server -d` installs missing components and shows the overlay. If “Display over other apps” is not granted, the system list opens; choose XTest Nova, enable the switch, and the overlay starts without another deploy. OS-family differences are in [overlay permission](docs/reference/overlay-permission.md). To restart, run `--stop` and then `server -d` again. Add `--legacy-unsafe-api` only in a trusted environment that needs the old arbitrary-command API. A LAN listener requires both `--allow-lan` and `--api-token-file`; do not put the token on the command line. `--hierarchy-provider system|shadow|nova` selects the hierarchy source, and the default is `system`.
 
 ### Access
 

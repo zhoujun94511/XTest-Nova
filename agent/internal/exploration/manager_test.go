@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zhoujun94511/xtest-nova/agent/internal/execution"
+	"github.com/zhoujun94511/xtest-nova/agent/internal/runner"
 )
 
 type changingActivityDevice struct{ calls int }
@@ -430,6 +431,9 @@ func TestPreviewReportsCanonicalForegroundActivity(t *testing.T) {
 	if err != nil || analysis.Activity != "com.example/com.example.MainActivity" {
 		t.Fatalf("preview = %#v, %v", analysis, err)
 	}
+	if analysis.Semantic != semanticStateKey(analysis, analysis.Activity) {
+		t.Fatalf("preview does not identify the graph entry: %q", analysis.Semantic)
+	}
 }
 
 func TestSessionExecutesBoundedDeterministicTap(t *testing.T) {
@@ -467,14 +471,15 @@ func TestSessionRequiresExplicitExecution(t *testing.T) {
 
 func TestInputStrategyDefaultsAndBounds(t *testing.T) {
 	config := Config{Package: "com.example", MaxSteps: 1, IntervalMillis: 100, Execute: true}
-	if err := config.Validate(); err != nil {
+	normalized := config
+	if err := normalized.normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if config.InputStrategy.CasesPerField != defaultInputCasesPerField || config.InputStrategy.MaxLength != defaultInputMaxLength {
-		t.Fatalf("input strategy defaults = %#v", config.InputStrategy)
+	if normalized.InputStrategy.CasesPerField != defaultInputCasesPerField || normalized.InputStrategy.MaxLength != defaultInputMaxLength {
+		t.Fatalf("input strategy defaults = %#v", normalized.InputStrategy)
 	}
-	config.InputStrategy.CasesPerField = maxInputCasesPerField + 1
-	if err := config.Validate(); err == nil {
+	normalized.InputStrategy.CasesPerField = maxInputCasesPerField + 1
+	if err := normalized.Validate(); err == nil {
 		t.Fatal("excessive input corpus was accepted")
 	}
 }
@@ -753,65 +758,115 @@ func TestExternalActionIsBlockedAndTargetIsRecovered(t *testing.T) {
 		t.Fatalf("commands = %s", commands)
 	}
 }
-func (*scriptedDevice) RunBytes(context.Context, string, ...string) ([]byte, error) { return nil, nil }
 
-func TestDFSBacktracksOnlyToKnownParent(t *testing.T) {
-	device := &scriptedDevice{}
+type systemOverlayBridgeDevice struct {
+	mu        sync.Mutex
+	recovered bool
+	commands  [][]string
+}
+
+func (d *systemOverlayBridgeDevice) Hierarchy(context.Context) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.recovered {
+		return pageA, nil
+	}
+	return `<hierarchy><node package="com.android.systemui" window-id="NotificationShade" window-active="true" window-focused="true" bounds="[0,0][1080,2400]"/></hierarchy>`, nil
+}
+func (*systemOverlayBridgeDevice) ForegroundPackage(context.Context) (string, error) {
+	return "com.example", nil
+}
+func (*systemOverlayBridgeDevice) ForegroundActivity(context.Context) (string, error) {
+	return "com.example/com.example.MainActivity", nil
+}
+func (d *systemOverlayBridgeDevice) Run(_ context.Context, name string, args ...string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.commands = append(d.commands, append([]string{name}, args...))
+	if name == "input" && len(args) >= 2 && args[0] == "keyevent" && args[1] == "HOME" {
+		d.recovered = true
+	}
+	return "", nil
+}
+func (*systemOverlayBridgeDevice) RunBytes(context.Context, string, ...string) ([]byte, error) {
+	return nil, nil
+}
+
+func TestTargetFocusWithActiveSystemOverlayUsesRecoveryBridge(t *testing.T) {
+	device := &systemOverlayBridgeDevice{}
 	manager := New(device, device, device)
-	_, err := manager.Start(Config{RequestID: "dfs", Package: "com.example", MaxSteps: 10, IntervalMillis: 100, Execute: true, EnableBacktrack: true, MaxBacktracks: 2})
+	state, err := manager.Start(Config{RequestID: "system-overlay-bridge", Package: "com.example", MaxSteps: 1, IntervalMillis: 100, Execute: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && (manager.State().Steps < 2 || manager.State().Backtracks < 1 || manager.State().DiscoveredEdges < 2) {
-		time.Sleep(10 * time.Millisecond)
+	if state.StopReason == "target_window_unavailable" {
+		t.Fatalf("bridge stopped on target window loss: %+v", state)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && manager.State().Running {
+		device.mu.Lock()
+		recovered := device.recovered
+		device.mu.Unlock()
+		if recovered {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	stopContext, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_, _ = manager.Stop(stopContext)
-	state := manager.State()
-	if state.Steps < 2 || state.Backtracks < 1 || state.DiscoveredStates < 2 || state.DiscoveredEdges < 2 || state.StopReason == "graph_exhausted" {
-		t.Fatalf("state = %#v", state)
+	state = manager.State()
+	if state.StopReason == "target_window_unavailable" || state.Recoveries < 2 {
+		t.Fatalf("state=%+v", state)
 	}
 	device.mu.Lock()
-	defer device.mu.Unlock()
-	if len(device.commands) != 2 || device.commands[0][1] != "tap" || device.commands[1][1] != "keyevent" || device.commands[1][2] != "BACK" {
-		t.Fatalf("commands = %#v", device.commands)
+	joined := strings.Join(flattenCommands(device.commands), "\n")
+	device.mu.Unlock()
+	if !strings.Contains(joined, "input keyevent BACK") || !strings.Contains(joined, "input keyevent HOME") {
+		t.Fatalf("bridge commands=%s", joined)
 	}
 }
 
-func TestDFSBacktrackExitRelaunchesOnlyTheTarget(t *testing.T) {
-	device := &scriptedDevice{exitOnBack: true}
-	manager := New(device, device, device)
-	_, err := manager.Start(Config{RequestID: "dfs-relaunch", Package: "com.example", MaxSteps: 10, IntervalMillis: 100, Execute: true, EnableBacktrack: true, MaxBacktracks: 2})
-	if err != nil {
-		t.Fatal(err)
+func (*scriptedDevice) RunBytes(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+
+func TestOrdinaryPageDoesNotUseDFSBacktrack(t *testing.T) {
+	manager := New(nil, nil, nil)
+	manager.returns["child"] = Action{ID: "parent", Type: "back", Description: "DFS backtrack", Backtrack: true}
+	manager.state.Running = true
+	manager.state.MaxBacktracks = 2
+	loop := &runLoop{exhaustedSemantic: "child", exhaustedCaptures: minimumExhaustedCapturesBeforeStop}
+	node := &graphNode{semantic: "child", analysis: Analysis{Fingerprint: "child"}, tried: map[string]bool{}, actionAttempts: map[string]int{}}
+	choice := manager.chooseActionLocked(Config{DurationSeconds: 60, EnableBacktrack: true, MaxBacktracks: 2}, node, node.analysis, "com.example/.MainActivity", loop)
+	if choice.action.Backtrack || choice.signal == loopNext {
+		t.Fatalf("ordinary page used DFS backtrack: choice=%+v", choice)
 	}
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) && (manager.State().Backtracks < 1 || manager.State().Recoveries < 1) {
-		time.Sleep(10 * time.Millisecond)
+}
+
+func TestOnboardingPageMayUseDFSBacktrack(t *testing.T) {
+	manager := New(nil, nil, nil)
+	manager.returns["child"] = Action{ID: "parent", Type: "back", Description: "DFS backtrack", Backtrack: true}
+	manager.state.Running = true
+	manager.state.MaxBacktracks = 2
+	loop := &runLoop{onboardingActive: true}
+	analysis := Analysis{Fingerprint: "child", Actions: []Action{{ID: "continue", Type: "tap", Description: "Continue"}}}
+	node := &graphNode{semantic: "child", analysis: analysis, tried: map[string]bool{"continue": true}, actionAttempts: map[string]int{}}
+	choice := manager.chooseActionLocked(Config{DurationSeconds: 60, EnableBacktrack: true, MaxBacktracks: 2}, node, analysis, "com.example/.MainActivity", loop)
+	if !choice.action.Backtrack || choice.signal != loopNext {
+		t.Fatalf("onboarding page did not use DFS backtrack: choice=%+v", choice)
 	}
-	stopContext, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, _ = manager.Stop(stopContext)
-	state := manager.State()
-	if state.Backtracks < 1 || state.Recoveries < 1 || state.StopReason == "graph_exhausted" {
-		t.Fatalf("state = %#v", state)
-	}
-	device.mu.Lock()
-	defer device.mu.Unlock()
-	var command []string
-	for _, candidate := range device.commands {
-		if len(candidate) > 1 && candidate[0] == "sh" && candidate[1] == "/system/bin/monkey" {
-			command = candidate
-			break
-		}
-	}
-	if command == nil {
-		t.Fatalf("commands = %#v", device.commands)
-	}
-	if len(command) != 7 || command[2] != "-p" || command[3] != "com.example" {
-		t.Fatalf("relaunch command = %#v", command)
+}
+
+func TestOnboardingPageDoesNotSelectVisibleBackBeforeForwardControls(t *testing.T) {
+	manager := New(nil, nil, nil)
+	manager.state.Running = true
+	analysis := Analysis{Fingerprint: "onboarding", Actions: []Action{
+		{ID: "back", Type: "tap", Description: "Back", ResourceID: "com.example:id/back", X: 80, Y: 140},
+		{ID: "continue", Type: "tap", Description: "Continue", ResourceID: "com.example:id/continue", X: 500, Y: 1800},
+	}}
+	node := &graphNode{semantic: "onboarding", analysis: analysis, tried: map[string]bool{}, actionAttempts: map[string]int{}}
+	choice := manager.chooseActionLocked(Config{DurationSeconds: 60, Seed: 1, EnableScroll: true}, node, analysis, "com.example/.MainActivity", &runLoop{onboardingActive: true})
+	if choice.signal != loopNext || choice.action.ID != "continue" {
+		t.Fatalf("onboarding selected reverse control: choice=%+v", choice)
 	}
 }
 
@@ -847,7 +902,7 @@ func TestExecuteInputClearsAndInjectsUTF8(t *testing.T) {
 	injector := &fakeTextInjector{}
 	manager := New(device, device, device, injector)
 	action := Action{Type: "input", X: 100, Y: 200, Text: "测试 😀"}
-	if err := manager.executeAction(context.Background(), action); err != nil {
+	if err := manager.executeAction(context.Background(), "", action); err != nil {
 		t.Fatal(err)
 	}
 	device.mu.Lock()
@@ -953,7 +1008,7 @@ func TestSessionPreprocessesConsentBeforeGraphExploration(t *testing.T) {
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		state := manager.State()
-		if state.SpecialActions >= 1 && state.LastSpecial != nil && state.LastSpecial.Kind == "consent" {
+		if state.LastSpecialLanding != nil && state.LastSpecialLanding.Outcome == "changed" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -964,6 +1019,16 @@ func TestSessionPreprocessesConsentBeforeGraphExploration(t *testing.T) {
 	state := manager.State()
 	if state.SpecialActions < 1 || state.LastSpecial == nil || state.LastSpecial.Kind != "consent" || state.StopReason == "graph_exhausted" {
 		t.Fatalf("state = %#v", state)
+	}
+	steps := manager.Steps()
+	if len(steps) == 0 || steps[0].Destination == "" || steps[0].SpecialLanding == nil || steps[0].SpecialLanding.Outcome != "changed" {
+		t.Fatalf("missing landing on ordinary page: %+v", steps)
+	}
+	for _, receipt := range manager.Receipts() {
+		if receipt.StepID == steps[0].StepID && (receipt.SettledFingerprint != steps[0].Destination ||
+			receipt.SpecialLanding == nil || *receipt.SpecialLanding != *steps[0].SpecialLanding) {
+			t.Fatalf("inconsistent ordinary landing: %+v", receipt)
+		}
 	}
 }
 
@@ -1089,16 +1154,17 @@ func (*ordinaryPermissionFlowDevice) RunBytes(context.Context, string, ...string
 	return nil, nil
 }
 
-func TestOrdinaryStepDestinationSurvivesSpecialActionAppend(t *testing.T) {
+func TestOrdinaryStepRecordsPermissionInterruptionAndRestoredPage(t *testing.T) {
 	device := &ordinaryPermissionFlowDevice{}
 	manager := New(device, device, device)
-	if _, err := manager.Start(Config{RequestID: "ordinary-permission", Package: "com.example", MaxSteps: 5, IntervalMillis: 100, Execute: true}); err != nil {
+	manager.SetArtifactRoot(t.TempDir())
+	if _, err := manager.Start(Config{RequestID: "ordinary-permission", Package: "com.example", MaxSteps: 5, IntervalMillis: 100, Execute: true, ExpectedActivities: []string{"com.example/.MainActivity"}}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(8 * time.Second)
 	for time.Now().Before(deadline) {
 		steps := manager.Steps()
-		if len(steps) >= 2 && steps[0].Destination != "" {
+		if len(steps) >= 2 && steps[0].Interruption != nil && steps[0].Interruption.RecoveredDestination != "" {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -1107,8 +1173,18 @@ func TestOrdinaryStepDestinationSurvivesSpecialActionAppend(t *testing.T) {
 	defer cancel()
 	_, _ = manager.Stop(stopContext)
 	steps, graph := manager.Steps(), manager.Graph()
-	if len(steps) < 2 || steps[0].Destination == "" || len(graph.Edges) < 1 || graph.Edges[0].To != steps[0].Destination {
+	coverage := manager.State().Coverage
+	if coverage == nil || coverage.Observed != 1 || len(coverage.Covered) != 1 || len(coverage.ExternalObserved) != 1 || coverage.ExternalObserved[0] != "com.android.permissioncontroller/.MainActivity" {
+		t.Fatalf("permission flow activity coverage=%+v", coverage)
+	}
+	if len(steps) < 2 || steps[0].Destination != "external:com.android.permissioncontroller" ||
+		steps[0].Interruption == nil || steps[0].Interruption.RecoveredDestination == "" || steps[1].Action.SpecialKind != "permission" {
 		t.Fatalf("steps=%#v graph=%#v", steps, graph)
+	}
+	for _, edge := range graph.Edges {
+		if edge.From == steps[0].From && edge.ActionID == steps[0].Action.ID && edge.To == steps[0].Interruption.RecoveredDestination {
+			t.Fatalf("permission-mediated transition became a direct edge: %+v", edge)
+		}
 	}
 }
 
@@ -1364,7 +1440,8 @@ func TestSpecialStepDoesNotAttributeLandingToPendingAction(t *testing.T) {
 	device := &interruptedMemoryDevice{}
 	manager := New(device, device, device)
 	manager.SetArtifactRoot(root)
-	if _, err := manager.Start(Config{RequestID: "special-memory", Package: "com.example", VersionCode: 12, MaxSteps: 5, IntervalMillis: 100, Execute: true}); err != nil {
+	scope := runner.BusinessScope{BusinessActivities: []string{"com.example/.Consent", "com.example/.NeverVisited"}}
+	if _, err := manager.Start(Config{RequestID: "special-memory", Package: "com.example", VersionCode: 12, MaxSteps: 5, IntervalMillis: 100, Execute: true, BusinessScope: scope, ExpectedActivities: scope.BusinessActivities}); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(8 * time.Second)
@@ -1375,14 +1452,22 @@ func TestSpecialStepDoesNotAttributeLandingToPendingAction(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	stopContext, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	_, _ = manager.Stop(stopContext)
-	state, steps := manager.State(), manager.Steps()
+	state, err := manager.Stop(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps := manager.Steps()
 	if state.SpecialActions < 1 || len(steps) < 2 || steps[0].Action.Text != "打开" || steps[0].Destination == "" {
 		t.Fatalf("state=%#v steps=%#v", state, steps)
 	}
 	memory := loadActivityMemory(root, "com.example", 12)
+	if state.Coverage == nil || len(state.Coverage.Covered) != 1 || state.Coverage.Covered[0] != "com.example/.Consent" || state.ActivityCovered != 1 {
+		t.Fatalf("special foreground activity coverage=%+v", state.Coverage)
+	}
+	coverage := state.BusinessCoverage
+	if coverage == nil || coverage.FirstObservedAt["com.example/.Consent"].IsZero() || len(coverage.Uncovered) != 1 || coverage.Uncovered[0] != "com.example/.NeverVisited" || coverage.UncoveredAtStopReason != state.StopReason {
+		t.Fatalf("special foreground business coverage=%+v", coverage)
+	}
 	if known, _ := memory.unseenFraction(semanticActionKey(steps[0].Action), nil); known {
 		t.Fatal("landing after a special step was stored for the pending action")
 	}

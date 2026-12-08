@@ -66,6 +66,31 @@ func TestAccumulatorCountsCachedNetworkRateOnce(t *testing.T) {
 	}
 }
 
+func TestBatteryTemperatureDistinguishesZeroFromMissing(t *testing.T) {
+	var out bytes.Buffer
+	w := csv.NewWriter(&out)
+	a := newAccumulator()
+	for _, input := range []string{"level: 92", "temperature: 0", "temperature: 300"} {
+		sample := novasystem.Performance{Battery: novasystem.ParseBattery(input)}
+		a.Add(sample)
+		if err := writeSample(w, time.Now(), sample); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Flush()
+	rows, err := csv.NewReader(&out).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rows[0][18] != "" || rows[1][18] != "0.0" || rows[2][18] != "30.0" {
+		t.Fatalf("temperatures=%s,%s,%s", rows[0][18], rows[1][18], rows[2][18])
+	}
+	v := a.Metrics()["battery_temperature_c"]
+	if v.Count != 2 || v.Minimum != 0 || v.Average != 15 {
+		t.Fatalf("summary=%+v", v)
+	}
+}
+
 func TestAccumulatorExcludesIdleFPSWithoutDroppingTrueIdleMetrics(t *testing.T) {
 	idleFPS, zeroRate := 0.0, 0.0
 	sampledAt := time.Unix(30, 0).UTC()
@@ -117,6 +142,53 @@ type blockingCollector struct {
 	calls int
 }
 
+type latePartialCollector struct{}
+
+func (latePartialCollector) Performance(ctx context.Context, _ string) (novasystem.Performance, error) {
+	<-ctx.Done()
+	return novasystem.Performance{Errors: map[string]string{"network": ctx.Err().Error()}}, nil
+}
+
+func TestStartRejectsExpiredFirstPartialSample(t *testing.T) {
+	root := t.TempDir()
+	manager := New(root, latePartialCollector{})
+	state, err := manager.StartConfig(context.Background(), Config{Package: "com.example.app", Duration: 50 * time.Millisecond})
+	if !errors.Is(err, context.DeadlineExceeded) || state.Running || state.Rows != 0 {
+		t.Fatalf("state=%+v error=%v", state, err)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("expired first sample created a session: %v %v", entries, err)
+	}
+}
+
+func TestDurationEndsLongIntervalAndInFlightSample(t *testing.T) {
+	for _, item := range []struct {
+		interval, duration time.Duration
+		calls              int
+	}{
+		{time.Minute, 150 * time.Millisecond, 1},
+		{time.Second, 1500 * time.Millisecond, 2},
+	} {
+		collector := &blockingCollector{}
+		manager := New(t.TempDir(), collector)
+		config := Config{Package: "com.example.app", Interval: item.interval, Duration: item.duration}
+		if _, err := manager.StartConfig(context.Background(), config); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-manager.done:
+		case <-time.After(item.duration + 3*time.Second):
+			_, _ = manager.Stop(context.Background())
+			t.Fatal("performance deadline did not finalize session")
+		}
+		state := manager.State()
+		if state.Error != "" || state.Running || state.Rows != 1 || collector.calls != item.calls {
+			t.Fatalf("unexpected final state=%+v calls=%d", state, collector.calls)
+		}
+	}
+}
+
 type transientCollector struct {
 	mu    sync.Mutex
 	calls int
@@ -146,13 +218,13 @@ func (f *blockingCollector) Performance(ctx context.Context, _ string) (novasyst
 
 func TestSessionUsesLegacyDirectoryAndCSVUnits(t *testing.T) {
 	root := t.TempDir()
-	gpu, current := 12.5, -420.0
+	gpu, current, temperature := 12.5, -420.0, 30.5
 	rxRate, txRate := 256.0, 128.0
 	rateSampledAt := time.Unix(10, 0).UTC()
 	manager := New(root, fakeCollector{novasystem.Performance{
 		CPU:    novasystem.CPUInfo{PID: 42, Percent: 1.25, SystemPercent: 9.5},
 		Memory: map[string]int{"total pss": 2048}, GPU: &novasystem.GPUInfo{Percent: gpu},
-		Battery: novasystem.BatteryInfo{CurrentMA: &current, Status: "discharging", Level: 80, Temperature: 30.5},
+		Battery: novasystem.BatteryInfo{CurrentMA: &current, Status: "discharging", Level: 80, Temperature: &temperature},
 		Network: novasystem.NetInfo{Rx: 1024, Tx: 512, RxBytesPerSecond: &rxRate, TxBytesPerSecond: &txRate, RateWindowMillis: 5000, RateSampledAt: rateSampledAt},
 		MetricStates: map[string]novasystem.MetricState{
 			"cpu": {State: "measured"}, "network_rate": {State: "measured"}, "gpu": {State: "measured"},

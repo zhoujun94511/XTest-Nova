@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -19,6 +20,11 @@ import (
 )
 
 const maxHierarchyBytes = 16 << 20
+
+const CodeUiAutomationDisconnected = "ui_automation_disconnected"
+
+// ErrUiAutomationDisconnected identifies a broken Android accessibility bridge.
+var ErrUiAutomationDisconnected = errors.New(CodeUiAutomationDisconnected + ": Android UiAutomation bridge is not connected")
 
 // Snapshot is the provider-neutral hierarchy result used inside Nova. XML stays
 // available during the first migration phase so existing HTTP and Runner
@@ -158,11 +164,12 @@ func (p *transientNovaProvider) Hierarchy(ctx context.Context) (result Snapshot,
 		}
 	}()
 	for {
-		readyContext, readyCancel := context.WithTimeout(ctx, 500*time.Millisecond)
-		readyErr := provider.Ready(readyContext)
-		readyCancel()
+		readyErr := provider.Ready(ctx)
 		if readyErr == nil {
 			return provider.Hierarchy(ctx)
+		}
+		if errors.Is(readyErr, ErrUiAutomationDisconnected) {
+			return Snapshot{}, readyErr
 		}
 		select {
 		case <-ctx.Done():
@@ -201,7 +208,7 @@ func (p *rpcProvider) Ready(ctx context.Context) error {
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode/100 != 2 {
-		return fmt.Errorf("%s health returned %s", p.name, response.Status)
+		return p.responseError(ctx, p.name+" health", response)
 	}
 	return nil
 }
@@ -228,7 +235,7 @@ func (p *rpcProvider) Hierarchy(ctx context.Context) (Snapshot, error) {
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode/100 != 2 {
-		return Snapshot{}, fmt.Errorf("%s returned %s", p.name, response.Status)
+		return Snapshot{}, p.responseError(ctx, p.name, response)
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxHierarchyBytes+1))
 	if err != nil {
@@ -260,6 +267,22 @@ func (p *rpcProvider) authorize(request *http.Request) {
 	}
 }
 
+func (p *rpcProvider) responseError(ctx context.Context, operation string, response *http.Response) error {
+	if metrics := captureMetrics(ctx); metrics != nil && response.StatusCode == http.StatusServiceUnavailable {
+		metrics.HTTP503++
+	}
+	status := fmt.Sprintf("%s returned %d %s", operation, response.StatusCode, http.StatusText(response.StatusCode))
+	if !p.legacy && response.StatusCode == http.StatusServiceUnavailable {
+		var failure struct {
+			Code string `json:"code"`
+		}
+		if err := json.NewDecoder(io.LimitReader(response.Body, 4096)).Decode(&failure); err == nil && failure.Code == CodeUiAutomationDisconnected {
+			return fmt.Errorf("%s: %w", status, ErrUiAutomationDisconnected)
+		}
+	}
+	return errors.New(status)
+}
+
 func (p *rpcProvider) httpClient() *http.Client {
 	if p.client != nil {
 		return p.client
@@ -276,7 +299,7 @@ func snapshot(source string, data []byte) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("%s returned invalid XML: %w", source, err)
 	}
-	if nodes == 0 {
+	if nodes == 0 && !hasRootlessWindow(document) {
 		return Snapshot{}, fmt.Errorf("%s returned a hierarchy without nodes", source)
 	}
 	return Snapshot{
@@ -292,12 +315,12 @@ func snapshot(source string, data []byte) (Snapshot, error) {
 func providerSnapshot(source string, data []byte) (Snapshot, error) {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
-		return Snapshot{}, fmt.Errorf("%s returned an empty hierarchy", source)
+		return Snapshot{}, emptyHierarchyError{source + " returned an empty hierarchy"}
 	}
 	document := string(trimmed)
 	nodes := quickHierarchyNodeCount(trimmed)
-	if nodes == 0 {
-		return Snapshot{}, fmt.Errorf("%s returned a hierarchy without nodes", source)
+	if nodes == 0 && !hasRootlessWindow(document) {
+		return Snapshot{}, emptyHierarchyError{source + " returned a hierarchy without nodes"}
 	}
 	if !bytes.Contains(trimmed, []byte("<hierarchy")) || !bytes.HasSuffix(trimmed, []byte("</hierarchy>")) {
 		return Snapshot{}, fmt.Errorf("%s returned an incomplete hierarchy", source)
@@ -307,6 +330,25 @@ func providerSnapshot(source string, data []byte) (Snapshot, error) {
 		Source: source, CapturedAt: time.Now().UTC(), XML: document, Bytes: len(document), Nodes: nodes,
 		Fingerprint: fmt.Sprintf("%x", sum),
 	}, nil
+}
+
+// A window without an accessibility root is a valid device observation.
+func hasRootlessWindow(document string) bool {
+	var tree struct {
+		XMLName xml.Name `xml:"hierarchy"`
+		Windows []struct {
+			HasRoot string `xml:"window-has-root,attr"`
+		} `xml:"window"`
+	}
+	if err := xml.Unmarshal([]byte(document), &tree); err != nil {
+		return false
+	}
+	for _, window := range tree.Windows {
+		if window.HasRoot == "false" {
+			return true
+		}
+	}
+	return false
 }
 
 func quickHierarchyNodeCount(document []byte) int {

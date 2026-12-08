@@ -38,6 +38,17 @@ func TestActivitiesRejectsUnexpectedProviderOutput(t *testing.T) {
 	}
 }
 
+func TestActivityMetadataNormalizesAndSortsPackageManagerOutput(t *testing.T) {
+	executor := &fakeExecutor{output: []byte(`[{"name":"com.example.app.SettingsActivity","exported":false,"enabled":true},{"name":"com.example.app.MainActivity","exported":true,"enabled":true},{"name":"com.example.app.SettingsActivity","exported":true,"enabled":false}]`)}
+	got, err := New(executor, 0).ActivityMetadata(context.Background(), "com.example.app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Name != "com.example.app/.MainActivity" || got[1].Name != "com.example.app/.SettingsActivity" || !got[0].Exported || got[1].Exported {
+		t.Fatalf("metadata=%#v", got)
+	}
+}
+
 func TestIconValidatesJPEGAndCommandFailure(t *testing.T) {
 	executor := &fakeExecutor{output: []byte{0xff, 0xd8, 0xff, 0xd9}}
 	if value, err := New(executor, 0).Icon(context.Background(), "com.example.app"); err != nil || len(value) != 4 {

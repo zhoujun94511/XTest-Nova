@@ -66,14 +66,19 @@ func (OSCapture) Capture(ctx context.Context, sink func(time.Time, Event)) error
 		return err
 	}
 	readerState := state{maxX: device.MaxX, maxY: device.MaxY, maxContacts: device.Contacts}
+	var eventClock captureClock
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
-		input, ok := parseLine(scanner.Text())
+		line := scanner.Text()
+		input, ok := parseLine(line)
 		if !ok {
 			continue
 		}
-		for _, event := range readerState.apply(input) {
-			sink(time.Now().UTC(), event)
+		if events := readerState.apply(input); len(events) > 0 {
+			at := eventClock.at(line, time.Now().UTC())
+			for _, event := range events {
+				sink(at, event)
+			}
 		}
 	}
 	if scanErr := scanner.Err(); scanErr != nil {
@@ -85,6 +90,28 @@ func (OSCapture) Capture(ctx context.Context, sink func(time.Time, Event)) error
 		return ctx.Err()
 	}
 	return err
+}
+
+// getevent -lt includes the kernel timestamp of each SYN_REPORT. Anchor it to
+// UTC once so hierarchy and orientation reads cannot lengthen a recorded tap.
+type captureClock struct {
+	wall   time.Time
+	device time.Duration
+}
+
+func (c *captureClock) at(line string, now time.Time) time.Time {
+	prefix, _, ok := strings.Cut(strings.TrimSpace(line), "]")
+	if !ok || !strings.HasPrefix(prefix, "[") {
+		return now
+	}
+	stamp, err := time.ParseDuration(strings.TrimSpace(prefix[1:]) + "s")
+	if err != nil || stamp < 0 {
+		return now
+	}
+	if c.wall.IsZero() || stamp < c.device {
+		c.wall, c.device = now, stamp
+	}
+	return c.wall.Add(stamp - c.device)
 }
 
 var deviceLine = regexp.MustCompile(`(?m)^add device \d+: (/dev/input/event\d+)`)

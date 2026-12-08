@@ -2,56 +2,91 @@ package com.openatx.xtest.nova.runner;
 
 import java.util.*;
 import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** Handles ads, billing, permissions and external-system interruptions before exploration input. */
 final class SpecialHandler {
     private static final int MAX_EXTERNAL_RECOVERIES = 3;
-    private static final String[] PERMISSION_PACKAGES = {"com.android.permissioncontroller", "com.google.android.permissioncontroller", "com.android.packageinstaller", "com.google.android.packageinstaller", "com.miui.packageinstaller", "com.miui.securitycenter", "com.samsung.android.permissioncontroller"};
-    private static final String[] REVIEW_PACKAGES = {"com.android.vending"};
-    private static final String[] SYSTEM_PICKER_PACKAGES = {"com.android.documentsui", "com.google.android.documentsui", "com.google.android.photopicker", "com.android.providers.media.module"};
-    private static final String[] SYSTEM_SETTINGS_PACKAGES = {"com.android.settings", "com.google.android.settings", "com.samsung.android.settings"};
-    private static final String[] CONSENT_MARKERS = {"terms of service", "terms and conditions", "privacy policy", "user agreement", "用户协议", "服务条款", "使用条款", "隐私政策", "隐私条款"};
-    private static final String[] CONSENT_INTENT_MARKERS = {"by tapping", "by clicking", "agree to", "i agree", "accept the terms", "我已阅读并同意", "同意并继续", "点击继续即表示"};
-    static final String[] CONSENT_TARGETS = {"agree", "accept", "continue", "i agree", "同意", "接受", "继续"};
-    private static final String[] PERMISSION_TARGETS = {"allow", "while using the app", "only this time", "允许", "使用应用时", "仅此一次"};
-    private static final String[] PAYWALL_MARKERS = {"subscription", "subscribe", "free trial", "start trial", "restore purchase", "premium", "top up", "recharge", "coin", "points", "payment", "one-time purchase", "订阅", "免费试用", "开始试用", "恢复购买", "高级版", "会员", "充值", "金币", "积分", "支付"};
-    private static final String[] REVIEW_MARKERS = {"rate this app", "reviews are only visible", "first star", "评价此应用", "评分", "撰写评价"};
-    private static final String[] PURCHASE_MARKERS = {"subscribe", "confirm purchase", "payment method", "订阅", "确认购买", "付款方式"};
-    static final String[] TARGET_PURCHASE_CONFIRMATION_MARKERS = {"pay now", "order info", "one-time purchase", "confirm payment", "place order", "立即支付", "订单信息", "确认支付", "提交订单"};
-    private static final String[] BILLING_ERROR_MARKERS = {"not configured for google play billing", "未配置为通过 google play 结算"};
-    private static final String[] BILLING_ERROR_TARGETS = {"ok", "got it", "知道了", "确定"};
-    private static final String[] DISMISS_TARGETS = {"close", "dismiss", "not now", "no thanks", "later", "skip", "cancel", "x", "关闭", "稍后", "不了", "跳过", "取消", "暂不"};
-    private static final String[] RESOLVER_MARKERS = {"open with", "complete action using", "just once", "打开方式", "仅此一次", "始终使用选择的应用程序"};
+    private static final String[] PERMISSION_PACKAGES = LexiconConfig.current().pkgArray("permissionControllers");
+    private static final String[] REVIEW_PACKAGES = LexiconConfig.current().pkgArray("reviewControllers");
+    private static final String[] SYSTEM_PICKER_PACKAGES = LexiconConfig.current().pkgArray("systemPickers");
+    private static final String[] SYSTEM_SETTINGS_PACKAGES = LexiconConfig.current().pkgArray("systemSettings");
+    private static final LexiconConfig.TermMatcher CONSENT_MATCHER = LexiconConfig.current().sceneMatcher("consentMarkers");
+    private static final LexiconConfig.TermMatcher CONSENT_INTENT_MATCHER = LexiconConfig.current().sceneMatcher("consentIntentMarkers");
+    private static final Set<String> CONSENT_ACCEPT = LexiconConfig.current().sceneSet("consentAcceptLabels");
+    private static final Set<String> CONSENT_DECLINE = LexiconConfig.current().sceneSet("consentDeclineLabels");
+    private static final String[] PERMISSION_TARGETS = LexiconConfig.current().sceneArray("permissionAllowTargets");
+    private static final String[] PERMISSION_ALLOW_IDS = LexiconConfig.current().pkgArray("permissionAllowIds");
+    private static final LexiconConfig.TermMatcher SUBSCRIPTION_MATCHER = LexiconConfig.current().sceneMatcher("paywallMarkers");
+    private static final LexiconConfig.TermMatcher PAYWALL_HINTS_MATCHER = LexiconConfig.current().safetyMatcher("paywallHints");
+    private static final LexiconConfig.TermMatcher BILLING_PERIOD_MATCHER = LexiconConfig.current().sceneMatcher("billingPeriodMarkers");
+    static final Pattern CURRENCY_PRICE = Pattern.compile("\\p{Sc}\\s*[0-9]|[0-9][0-9.,]*\\s*\\p{Sc}");
+    private static final LexiconConfig.TermMatcher REVIEW_MATCHER = LexiconConfig.current().sceneMatcher("reviewMarkers");
+    private static final LexiconConfig.TermMatcher PURCHASE_MATCHER = LexiconConfig.current().safetyMatcher("purchaseMarkers");
+    static final String[] TARGET_PURCHASE_CONFIRMATION_MARKERS = LexiconConfig.current().safetyArray("targetPurchaseConfirmationMarkers");
+    private static final LexiconConfig.TermMatcher TARGET_PURCHASE_CONFIRMATION_MATCHER = LexiconConfig.current().safetyMatcher("targetPurchaseConfirmationMarkers");
+    private static final LexiconConfig.TermMatcher BILLING_ERROR_MATCHER = LexiconConfig.current().sceneMatcher("billingErrorMarkers");
+    private static final String[] BILLING_ERROR_TARGETS = LexiconConfig.current().sceneArray("billingErrorTargets");
+    private static final String[] DISMISS_TARGETS = LexiconConfig.current().sceneArray("dismissTargets");
+    private static final LexiconConfig.TermMatcher HANDOFF_OR_PAYMENT_MATCHER = LexiconConfig.current().safetyMatcher("handoffOrPayment");
+    private static final LexiconConfig.TermMatcher RESOLVER_MATCHER = LexiconConfig.current().sceneMatcher("resolverMarkers");
+    private static final LexiconConfig.TermMatcher ONBOARDING_SKIP_MATCHER = LexiconConfig.current().sceneMatcher("onboardingSkipMarkers");
+    private static final String[] ONBOARDING_FORWARD_MARKERS = LexiconConfig.current().sceneArray("onboardingForwardMarkers");
+    private static final LexiconConfig.TermMatcher ONBOARDING_FORWARD_MATCHER = LexiconConfig.current().sceneMatcher("onboardingForwardMarkers");
     final Config config;
     final ShellInput input;
+    final ExplorationRecovery recovery;
     final Map<String,Integer> attempts = new HashMap<>();
     final Map<String,Long> attemptAt = new HashMap<>();
     boolean adActive;
     int adEncounter;
+    int lastSuppressedAdEncounter;
     final Map<String,Long> adWaitStarted = new HashMap<>();
+    private AdTapFeedback adFeedback = new AdTapFeedback();
     boolean suppressRandom;
     boolean paywallContext;
+    private String observedHierarchy;
+    String pickerPhase = "";
     static final long EXHAUSTION_BACK_MILLIS = 8_000L;
     boolean exhaustionBackPending;
     String exhaustionBackActivity = "";
+    String exhaustionBackSemantic = "";
+    boolean externalTaskReset;
     long exhaustionBackUntil;
 
-    SpecialHandler(Config config, ShellInput input) { this.config = config; this.input = input; }
+    SpecialHandler(Config config, ShellInput input) { this(config, input, new ExplorationRecovery()); }
+
+    private SpecialHandler(Config config, ShellInput input, ExplorationRecovery recovery) {
+        this.config = config;
+        this.input = input;
+        this.recovery = recovery;
+    }
 
     static SpecialHandler succeeding(SpecialHandler previous, Config config, ShellInput input) {
-        SpecialHandler next = new SpecialHandler(config, input);
+        SpecialHandler next = new SpecialHandler(config, input, previous == null ? new ExplorationRecovery() : previous.recovery);
         if (previous != null) {
+            next.adFeedback = previous.adFeedback;
             next.exhaustionBackPending = previous.exhaustionBackPending;
             next.exhaustionBackActivity = previous.exhaustionBackActivity;
+            next.exhaustionBackSemantic = previous.exhaustionBackSemantic;
             next.exhaustionBackUntil = previous.exhaustionBackUntil;
+            next.externalTaskReset = previous.externalTaskReset;
         }
         return next;
     }
 
-    void noteExhaustionBack(String activity) {
+    void noteExhaustionBack(String activity, String semantic) {
         exhaustionBackPending = true;
         exhaustionBackActivity = activity == null ? "" : activity;
+        exhaustionBackSemantic = semantic;
         exhaustionBackUntil = System.currentTimeMillis() + EXHAUSTION_BACK_MILLIS;
+    }
+
+    void observeAfterExhaustionBack(String semantic, boolean acted) {
+        if (exhaustionBackPending && (acted || (!semantic.isEmpty() && !exhaustionBackSemantic.isEmpty()
+                && !semantic.equals(exhaustionBackSemantic)))) {
+            exhaustionBackPending = false;
+        }
     }
 
     /** The same page keeps the pending cold start until the clock expires. Another in-app page clears it. */
@@ -98,7 +133,7 @@ final class SpecialHandler {
     static boolean isLauncherSurface(String foreground, String activity) {
         String pkg = foreground == null ? "" : foreground.toLowerCase(Locale.ROOT);
         if (pkg.endsWith(".home") || launcherSegment(lastPackageSegment(pkg)) || SYSTEM_LAUNCHER_PACKAGES.contains(pkg)) return true;
-        if (Main.isHandoffActivity(activity)) return false;
+        if (SafetyActionPolicy.activitySimpleName(activity).endsWith("activitylauncher")) return false;
         String name = SafetyActionPolicy.activitySimpleName(activity);
         return "home".equals(name) || "homeactivity".equals(name) || "launcher".equals(name)
                 || "launcheractivity".equals(name) || launcherSegment(name);
@@ -127,27 +162,78 @@ final class SpecialHandler {
         return exhaustionBackPending && launcher;
     }
 
+    static boolean permissionSurface(String activity, String page) {
+        if (!contains(PERMISSION_PACKAGES, activityPackage(activity))) return false;
+        String name = SafetyActionPolicy.activitySimpleName(activity);
+        if ("grantpermissionsactivity".equals(name) || "requestpermissionsactivity".equals(name)
+                || "permissionrequestactivity".equals(name) || "permissiondialogactivity".equals(name)
+                || "requestpermissionactivity".equals(name) || "grantpermissionactivity".equals(name)) return true;
+        return page.contains(":id/permission_allow") && (page.contains(":id/permission_deny") || page.contains(":id/permission_message"));
+    }
+
     /** Pure classifier for post-coordinate evidence. It never authorizes or performs an action. */
     static String classifyEvidence(String targetPackage, String activity, String xml) {
         String foreground = activityPackage(activity);
-        String page = xml == null ? "" : xml.toLowerCase(Locale.ROOT);
-        if (AdScenePolicy.isKnownActivity(activity) || AdScenePolicy.hasContentEvidence(page)) return "ad";
+        String page = visibleText(foreground, xml);
         if (!targetPackage.equals(foreground)) {
-            if (contains(PERMISSION_PACKAGES, foreground)) return "permission";
+            if (permissionSurface(activity, page)) return "permission";
             if (contains(SYSTEM_PICKER_PACKAGES, foreground)) return "system_picker";
             if (contains(SYSTEM_SETTINGS_PACKAGES, foreground)) return "system_settings";
-            if (contains(REVIEW_PACKAGES, foreground)) return containsAny(page, PURCHASE_MARKERS) ? "purchase_confirmation" : "review";
+            if (contains(REVIEW_PACKAGES, foreground)) return PURCHASE_MATCHER.containsIn(page) ? "purchase_confirmation" : "review";
             if ("android".equals(foreground)) return "system_resolver";
             return "external_package";
         }
-        if (containsAny(page, TARGET_PURCHASE_CONFIRMATION_MARKERS)) return "purchase_confirmation";
-        if (containsAny(page, PAYWALL_MARKERS)) return "paywall";
-        if (containsAny(page, CONSENT_MARKERS) && containsAny(page, CONSENT_INTENT_MARKERS)) return "consent";
+        if (AdScenePolicy.isKnownActivity(activity) || AdScenePolicy.hasContentEvidence(page)) return "ad";
+        if (TARGET_PURCHASE_CONFIRMATION_MATCHER.containsIn(page)) return "purchase_confirmation";
+        if (CONSENT_MATCHER.containsIn(page) && CONSENT_INTENT_MATCHER.containsIn(page)
+                && consentControls(xml, foreground, Collections.<String>emptyList()).hasDecision) return "consent";
+        if (isSubscriptionOffer(activity, page)) return "paywall";
+        if (hasSkipAndContinue(page)) return "onboarding";
+        if (PAYWALL_HINTS_MATCHER.containsIn(page)) return "paywall";
         return "";
     }
 
     static String adAttemptKey(int encounter, String activity, String phase) {
         return "ad|" + encounter + "|" + (activity == null ? "" : activity) + "|" + phase;
+    }
+
+    static String visibleText(String foreground, String xml) {
+        if (xml == null || xml.isEmpty()) return "";
+        if (!xml.contains("<")) return xml.toLowerCase(Locale.ROOT);
+        Matcher tags = NodeExplorer.NODE_TAG.matcher(InteractiveWindows.forInput(xml));
+        StringBuilder text = new StringBuilder();
+        while (tags.find()) {
+            if (tags.group().startsWith("</")) continue;
+            Map<String,String> attrs = NodeExplorer.Node.attributes(tags.group());
+            String pkg = attrs.getOrDefault("package", "");
+            if (!pkg.isEmpty() && !foreground.equals(pkg) || "false".equals(attrs.get("visible-to-user"))) continue;
+            text.append(' ').append(NodeExplorer.Node.controlEvidence(attrs));
+        }
+        return text.toString();
+    }
+
+    private static boolean isSubscriptionOffer(String activity, String page) {
+        return SafetyActionPolicy.activitySimpleName(activity).contains("paywall")
+                || SUBSCRIPTION_MATCHER.containsIn(page)
+                || (BILLING_PERIOD_MATCHER.containsIn(page) && CURRENCY_PRICE.matcher(page).find());
+    }
+
+    // This only qualifies an alternative to Back. Ordinary sampling has its own policy.
+    static boolean sensitiveForwardTap(NodeExplorer.Node node) {
+        String evidence = node.controlEvidence();
+        if (AdScenePolicy.hasContentEvidence(evidence) || AdScenePolicy.hasRewardEvidence(evidence)
+                || HANDOFF_OR_PAYMENT_MATCHER.containsIn(evidence) || SUBSCRIPTION_MATCHER.containsIn(evidence)
+                || PAYWALL_HINTS_MATCHER.containsIn(evidence) || TARGET_PURCHASE_CONFIRMATION_MATCHER.containsIn(evidence)) return true;
+        for (String raw : new String[]{node.value("text"), node.value("content-desc"), SafetyActionPolicy.resourceEntry(node.value("resource-id"))}) {
+            String label = SafetyActionPolicy.normalizeLabel(raw);
+            if (contains(DISMISS_TARGETS, label) || "icon".equals(label) || "image".equals(label) || "button".equals(label) || SafetyActionPolicy.billingEvidence(label)
+                    || SafetyActionPolicy.confirmsIrreversibleAction(label) || SafetyActionPolicy.submitsBilling(label)) return true;
+        }
+        return false;
+    }
+
+    private static boolean hasSkipAndContinue(String page) {
+        return ONBOARDING_SKIP_MATCHER.containsIn(page) && ONBOARDING_FORWARD_MATCHER.containsIn(page);
     }
 
     String preflight(String activity) {
@@ -159,7 +245,8 @@ final class SpecialHandler {
             }
             String foreground = activityPackage(activity);
             if (activity == null || activity.isEmpty() || foreground.isEmpty()) return "skip";
-            if (Main.isHandoffActivity(activity)) return null;
+            if (!contains(SYSTEM_PICKER_PACKAGES, foreground)) pickerPhase = "";
+            if (Main.systemHandoff(activity)) return null;
             if (config.packageName.equals(foreground)) {
                 if (exhaustionBackPending && !keepsExhaustionBack(exhaustionBackActivity, activity, now, exhaustionBackUntil)) {
                     exhaustionBackPending = false;
@@ -167,11 +254,10 @@ final class SpecialHandler {
                 }
                 resetExternalRecoveryBudget();
             }
-            boolean adActivity = AdScenePolicy.isKnownActivity(activity);
             boolean knownController = contains(PERMISSION_PACKAGES, foreground) || contains(REVIEW_PACKAGES, foreground) ||
                     contains(SYSTEM_PICKER_PACKAGES, foreground) || contains(SYSTEM_SETTINGS_PACKAGES, foreground) || "android".equals(foreground);
-            if (!config.packageName.equals(foreground) && !knownController && !adActivity) return recoverExternal(activity, "external_package");
-            if (contains(SYSTEM_PICKER_PACKAGES, foreground)) return recoverExternal(activity, "system_picker");
+            if (!config.packageName.equals(foreground) && !knownController) return recoverExternal(activity, "external_package");
+            if (!config.packageName.equals(foreground) && contains(SYSTEM_PICKER_PACKAGES, foreground)) return handlePicker(activity);
             if (contains(SYSTEM_SETTINGS_PACKAGES, foreground)) return recoverExternal(activity, "system_settings");
         } catch (Exception error) {
             emit("special_fallback", activity, "unknown", "safe", ",\"error\":\"" + Guard.escape(String.valueOf(error.getMessage())) + "\"");
@@ -179,83 +265,125 @@ final class SpecialHandler {
         return null;
     }
 
+    void observeAdForeground(String activity) {
+        String fields = adFeedback.observe(activity, config.packageName, input.inputSequence, CoordinateActionEvidence.elapsedRealtimeMillis());
+        if (fields != null) emit("ad_external_landing", activity, "ad", "dismiss", fields);
+    }
+
     String handle(String activity, String xml) {
+        observedHierarchy = xml;
         suppressRandom = false;
         paywallContext = false;
         try {
             String foreground = activityPackage(activity);
-            boolean permission = contains(PERMISSION_PACKAGES, foreground);
+            boolean permissionHost = contains(PERMISSION_PACKAGES, foreground);
             boolean review = contains(REVIEW_PACKAGES, foreground);
-            boolean adActivity = AdScenePolicy.isKnownActivity(activity);
             boolean external = !config.packageName.equals(foreground);
             boolean systemPicker = external && contains(SYSTEM_PICKER_PACKAGES, foreground);
-            boolean systemSettings = external && contains(SYSTEM_SETTINGS_PACKAGES, foreground);
+            boolean systemSettings = external && isSystemSettings(foreground);
             boolean potentialResolver = external && "android".equals(foreground);
-            if (!permission && !review && !systemPicker && !systemSettings && !potentialResolver && !adActivity && external) {
+            if (external && !permissionHost && !review && !systemPicker && !systemSettings && !potentialResolver) {
                 return recoverExternal(activity, "external_package");
             }
             List<NodeExplorer.Node> nodes = new ArrayList<>();
             StringBuilder page = new StringBuilder();
-            Matcher tags = NodeExplorer.NODE_TAG.matcher(xml);
+            Matcher tags = NodeExplorer.NODE_TAG.matcher(InteractiveWindows.forInput(xml));
             while (tags.find()) {
                 String tag = tags.group();
                 if (tag.startsWith("</")) continue;
                 NodeExplorer.Node node = NodeExplorer.Node.parse(tag);
-                if (node == null || (!adActivity && !node.value("package").isEmpty() && !foreground.equals(node.value("package")))) continue;
+                if (node == null || "false".equals(node.value("visible-to-user")) || (!node.value("package").isEmpty() && !foreground.equals(node.value("package")))) continue;
                 nodes.add(node);
-                page.append(' ').append(node.value("text")).append(' ').append(node.value("content-desc")).append(' ').append(node.value("resource-id"));
+                page.append(' ').append(node.controlEvidence());
             }
-            String normalizedPage = page.toString().toLowerCase(Locale.ROOT);
+            String normalizedPage = page.toString();
+            String destructiveReason = external ? "" : destructiveConfirmation(activity, normalizedPage, nodes);
+            if (!destructiveReason.isEmpty()) {
+                suppressRandom = true;
+                String key = "protected_confirmation|" + activity;
+                int attempt = attempts.getOrDefault(key, 0);
+                String reasonField = ",\"reason\":\"" + destructiveReason + "\"";
+                String event = reasonField + ",\"attempt\":" + attempt;
+                if (attempt >= 2) {
+                    emit("destructive_context_blocked", activity, "protected_confirmation", "dismiss", event + ",\"gesture\":\"stop\"");
+                    return "stop:" + ExplorationRecovery.STALLED;
+                }
+                attempts.put(key, attempt + 1);
+                try {
+                    input.key("KEYCODE_BACK");
+                    emit("destructive_context_blocked", activity, "protected_confirmation", "dismiss",
+                            reasonField + ",\"attempt\":" + (attempt + 1) + ",\"gesture\":\"back\"");
+                    return "skip";
+                } catch (Exception failure) {
+                    emit("destructive_context_blocked", activity, "protected_confirmation", "dismiss", event + ",\"gesture\":\"stop\",\"error\":\"back_failed\"");
+                    return "stop:" + ExplorationRecovery.STALLED;
+                }
+            }
+            attempts.keySet().removeIf(key -> key.startsWith("protected_confirmation|"));
             if (systemPicker) {
-                return recoverExternal(activity, "system_picker");
+                return handlePicker(activity);
             }
             if (systemSettings) {
                 return recoverExternal(activity, "system_settings");
             }
             if (potentialResolver) {
-                if (containsAny(normalizedPage, RESOLVER_MARKERS)) {
+                if (RESOLVER_MATCHER.containsIn(normalizedPage)) {
                     input.key("KEYCODE_BACK");
                     emit("special_action", activity, "system_resolver", "dismiss", ",\"gesture\":\"back\"");
                     return "skip";
                 }
                 return recoverExternal(activity, "external_package");
             }
-            if (permission) return act(nodes, PERMISSION_TARGETS, "permission", "allow", activity, normalizedPage);
+            if (external && permissionHost) {
+                if (permissionSurface(activity, normalizedPage)) return act(nodes, PERMISSION_TARGETS, "permission", "allow", activity, normalizedPage);
+                return recoverExternal(activity, "external_package");
+            }
             if (review) {
-                if (containsAny(normalizedPage, REVIEW_MARKERS)) return act(nodes, DISMISS_TARGETS, "review", "dismiss", activity, normalizedPage);
-                if (containsAny(normalizedPage, BILLING_ERROR_MARKERS)) return act(nodes, BILLING_ERROR_TARGETS, "billing_error", "dismiss", activity, normalizedPage);
-                if (containsAny(normalizedPage, PURCHASE_MARKERS)) {
+                if (REVIEW_MATCHER.containsIn(normalizedPage)) return act(nodes, DISMISS_TARGETS, "review", "dismiss", activity, normalizedPage);
+                if (BILLING_ERROR_MATCHER.containsIn(normalizedPage)) return act(nodes, BILLING_ERROR_TARGETS, "billing_error", "dismiss", activity, normalizedPage);
+                if (PURCHASE_MATCHER.containsIn(normalizedPage)) {
                     input.key("KEYCODE_BACK");
                     emit("special_action", activity, "purchase_confirmation", "dismiss", ",\"gesture\":\"back\"");
                     return "skip";
                 }
                 return recoverExternal(activity, "external_package");
             }
-            if (!external && containsAny(normalizedPage, TARGET_PURCHASE_CONFIRMATION_MARKERS)) {
+            if (!external && TARGET_PURCHASE_CONFIRMATION_MATCHER.containsIn(normalizedPage)) {
                 return act(nodes, DISMISS_TARGETS, "purchase_confirmation", "dismiss", activity, normalizedPage);
             }
-            if (containsAny(normalizedPage, CONSENT_MARKERS) && containsAny(normalizedPage, CONSENT_INTENT_MARKERS)) {
-                NodeExplorer.Node target = find(nodes, CONSENT_TARGETS);
-                if (target != null) return act(target, "consent", "accept", activity, normalizedPage);
+            if (!external && CONSENT_MATCHER.containsIn(normalizedPage) && CONSENT_INTENT_MATCHER.containsIn(normalizedPage)) {
+                ConsentControls controls = consentControls(xml, foreground, config.blockedControls);
+                if (controls.accept != null) return act(controls.accept, "consent", "accept", activity, normalizedPage);
+                if (controls.hasDecision) {
+                    emit("special_unhandled", activity, "consent", "accept", ",\"reason\":\"no_enabled_accept_control\"");
+                    return "stop:policy_required";
+                }
             }
-            if ((normalizedPage.contains("skip") || normalizedPage.contains("跳过")) && (normalizedPage.contains("continue") || normalizedPage.contains("继续"))) {
-                NodeExplorer.Node target = find(nodes, new String[]{"continue", "next", "继续", "下一步"});
-                String key = "onboarding|" + NodeExplorer.SceneSnapshot.digest(normalizedPage);
-                if (target != null && !attempts.containsKey(key)) return act(target, "onboarding", "advance", activity, normalizedPage);
-                return swipe(nodes, activity, normalizedPage);
-            }
+            boolean adActivity = AdScenePolicy.isKnownActivity(activity);
             boolean detectedAd = adActivity || AdScenePolicy.hasContentEvidence(normalizedPage);
             if (detectedAd) {
                 if (!adActive) { adActive = true; adEncounter++; }
                 AdScenePolicy.Scene adScene = AdScenePolicy.classify(activity, normalizedPage);
-                NodeExplorer.Node target = find(nodes, DISMISS_TARGETS);
-                NodeExplorer.Node explicitTarget = AdScenePolicy.findExplicitDismiss(nodes, adActivity ? "" : foreground, adScene.phase);
-                if (explicitTarget != null) target = explicitTarget;
-                if (target == null && adActivity) target = AdScenePolicy.findCornerDismiss(nodes, "");
+                long observedAt = CoordinateActionEvidence.elapsedRealtimeMillis();
+                nodes.removeIf(AdScenePolicy::hasLaunchURI);
+                if (nodes.removeIf(node -> adFeedback.blocked(activity, adScene.type, node, observedAt)) && lastSuppressedAdEncounter != adEncounter) {
+                    lastSuppressedAdEncounter = adEncounter;
+                    emit("ad_candidate_suppressed", activity, "ad", "dismiss", ",\"reason\":\"recent_external_landing\"");
+                }
+                String source = "explicit_dismiss";
+                NodeExplorer.Node target = AdScenePolicy.findExplicitDismiss(nodes, foreground, adScene.phase);
+                if (target == null && !"confirm_exit".equals(adScene.phase)) {
+                    target = find(nodes, DISMISS_TARGETS);
+                    source = "generic_dismiss";
+                    if (target == null && adActivity) {
+                        target = AdScenePolicy.findCornerDismiss(nodes, foreground);
+                        source = "corner_control";
+                    }
+                }
                 if (target != null) {
                     adWaitStarted.remove(activity);
                     String phaseKey = adAttemptKey(adEncounter, activity, adScene.phase);
-                    String result = actAt(target, AdScenePolicy.dismissX(target), target.centerY(), "ad", "dismiss", activity, normalizedPage, phaseKey);
+                    String result = actAt(target, AdScenePolicy.dismissX(target), target.centerY(), "ad", "dismiss", activity, normalizedPage, phaseKey, source, adScene);
                     emit("ad_transition", activity, "ad", "dismiss", ",\"adType\":\"" + adScene.type + "\",\"adPhase\":\"" + adScene.phase + "\"");
                     return result;
                 }
@@ -269,7 +397,7 @@ final class SpecialHandler {
                         return "skip";
                     }
                     adWaitStarted.remove(activity);
-                    String attemptKey = "ad-back|" + NodeExplorer.SceneSnapshot.digest(normalizedPage);
+                    String attemptKey = "ad-back|" + adEncounter + "|" + activity;
                     int attempt = attempts.containsKey(attemptKey) ? attempts.get(attemptKey) : 0;
                     if (attempt >= 1) {
                         attempts.remove(attemptKey);
@@ -283,17 +411,67 @@ final class SpecialHandler {
                     emit("special_action", activity, "ad", "dismiss", ",\"gesture\":\"back\",\"reason\":\"dismiss_timeout\",\"attempt\":1,\"limit\":1,\"relaunchGraceMillis\":1500");
                     return "skip";
                 }
-            } else {
-                adActive = false;
+            } else if (adActive) {
+                resetAdRecoveryState();
             }
-            if (containsAny(normalizedPage, PAYWALL_MARKERS)) {
+            boolean offer = isSubscriptionOffer(activity, normalizedPage);
+            if (!offer && hasSkipAndContinue(normalizedPage)) {
+                NodeExplorer.Node target = find(nodes, ONBOARDING_FORWARD_MARKERS);
+                String key = "onboarding|" + NodeExplorer.SceneSnapshot.digest(normalizedPage);
+                if (target != null && !attempts.containsKey(key)) return act(target, "onboarding", "advance", activity, normalizedPage);
+                return swipe(nodes, activity, normalizedPage);
+            }
+            if (offer || (PAYWALL_HINTS_MATCHER.containsIn(normalizedPage) && !hasGuideAdvance(activity, nodes))) {
                 suppressRandom = true;
                 paywallContext = true;
             }
+        } catch (ShellInput.TouchChanged changed) {
+            emit("special_wait", activity, "window", "reobserve", ",\"reason\":\"window_touch_unconfirmed\"");
+            return "skip";
         } catch (Exception error) {
             emit("special_fallback", activity, "unknown", "safe", ",\"error\":\"" + Guard.escape(String.valueOf(error.getMessage())) + "\"");
         }
         return null;
+    }
+
+    private static String destructiveConfirmation(String activity, String page, List<NodeExplorer.Node> nodes) {
+        if (SafetyActionPolicy.accountRemovalIntent(SafetyActionPolicy.activitySimpleName(activity))) return "account_removal";
+        if (!SafetyActionPolicy.irreversibleWarning(page)) return "";
+        if (SafetyActionPolicy.accountRemovalIntent(page)) return "account_removal";
+        for (NodeExplorer.Node node : nodes) {
+            if (!node.actionable() || !node.validArea() || !"true".equals(node.value("enabled"))) continue;
+            String label = node.withDescendantActionLabel(nodes).actionLabel();
+            if (SafetyActionPolicy.confirmsIrreversibleAction(label)
+                    || "true".equals(node.value("checkable")) && SafetyActionPolicy.irreversibleWarning(label)) return "irreversible_confirmation";
+        }
+        return "";
+    }
+
+    private static boolean hasGuideAdvance(String activity, List<NodeExplorer.Node> nodes) {
+        if (!NodeExplorer.SceneSnapshot.hasOnboardingContext(activity, nodes)) return false;
+        for (NodeExplorer.Node node : nodes) {
+            if (node.validArea() && !"false".equals(node.value("visible-to-user")) && node.isOnboardingAdvance()) return true;
+        }
+        return false;
+    }
+
+    String handlePicker(String activity) throws Exception {
+        if (config.pickerFixtureSha256.isEmpty() || "dismiss".equals(pickerPhase)) return recoverExternal(activity, "system_picker");
+        input.requireInteractive();
+        try {
+            String body = "{\"token\":\"" + Guard.escape(config.controlToken) + "\",\"activity\":\"" +
+                    Guard.escape(activity) + "\",\"phase\":\"" + Guard.escape(pickerPhase) + "\"}";
+            String result = Guard.post("http://127.0.0.1:7912/v1/monkey/picker", body);
+            Matcher match = Pattern.compile("\"phase\"\\s*:\\s*\"(collections|device|album|select|confirm|dismiss)\"").matcher(result);
+            if (!match.find()) throw new java.io.IOException("invalid picker phase");
+            pickerPhase = match.group(1);
+            emit("special_action", activity, "system_picker", "fixture", ",\"phase\":\"" + pickerPhase + "\"");
+        } catch (java.io.IOException error) {
+            // Reobserve foreground on the next turn before issuing any fallback input.
+            pickerPhase = "dismiss";
+            emit("special_fallback", activity, "system_picker", "fixture_unavailable", "");
+        }
+        return "skip";
     }
 
     String recoverExternal(String activity, String kind) throws Exception {
@@ -302,14 +480,16 @@ final class SpecialHandler {
         int count = attempts.containsKey(key) ? attempts.get(key) : 0;
         boolean launcher = isLauncherSurface(foreground, activity);
         if (coldStartAfterExhaustionBack(exhaustionBackPending, launcher)) {
+            recovery.recordTaskRoot(exhaustionBackActivity, exhaustionBackSemantic);
             exhaustionBackPending = false;
             exhaustionBackActivity = "";
             return relaunchTarget(activity, kind, key, "exhaustion_left_task");
         }
         if (launcher) {
             input.wakeAndDismissKeyguard();
-            input.run("monkey", "-p", config.packageName, "-c", "android.intent.category.LAUNCHER", "1");
-            Thread.sleep(Math.max(300, 300));
+            input.launchApp(config.packageName);
+            recovery.launched();
+            Thread.sleep(300);
             if (config.packageName.equals(activityPackage(Guard.currentActivity(input)))) {
                 emit("special_action", activity, kind, "recover", ",\"gesture\":\"launch\",\"reason\":\"launcher_recovery\"");
                 return "skip";
@@ -317,7 +497,17 @@ final class SpecialHandler {
             return relaunchTarget(activity, kind, key, "launcher_recovery");
         }
         if (count >= MAX_EXTERNAL_RECOVERIES) {
-            return relaunchTarget(activity, kind, key, "back_recovery_exhausted");
+            // Check the current foreground again after the last BACK. Only a
+            // persistent external screen justifies clearing the target task.
+            if (!activity.equals(Guard.currentActivity(input))) return "skip";
+            if (externalTaskReset) return "stop:target_foreground_unavailable";
+            externalTaskReset = true;
+            String observed = input.launchApp(config.packageName, true);
+            recovery.launched();
+            emit("external_task_recovery", observed, kind, "recover",
+                    ",\"previousActivity\":\"" + Guard.escape(activity) + "\",\"targetReached\":" +
+                    config.packageName.equals(activityPackage(observed)));
+            return "skip";
         }
         attempts.put(key, count + 1);
         input.key("KEYCODE_BACK");
@@ -326,16 +516,27 @@ final class SpecialHandler {
     }
 
     String relaunchTarget(String activity, String kind, String key, String reason) throws Exception {
+        if (!recovery.reserveColdStart()) {
+            emit("relaunch_suppressed", activity, kind, "recover",
+                    ",\"reason\":\"" + reason + "\",\"coldStartsWithoutProgress\":" + recovery.coldStartsWithoutProgress +
+                    ",\"limit\":" + ExplorationRecovery.MAX_COLD_STARTS_WITHOUT_PROGRESS +
+                    ",\"confirmedProgress\":" + recovery.confirmedProgress);
+            return "stop:" + ExplorationRecovery.STALLED;
+        }
         input.wakeAndDismissKeyguard();
         long requestedAt = System.currentTimeMillis();
         emit("relaunch_requested", activity, kind, "recover",
-                ",\"reason\":\"" + reason + "\",\"targetPackage\":\"" + config.packageName + "\"");
+                ",\"reason\":\"" + reason + "\",\"targetPackage\":\"" + config.packageName +
+                "\",\"coldStartsWithoutProgress\":" + recovery.coldStartsWithoutProgress +
+                ",\"confirmedProgress\":" + recovery.confirmedProgress);
         input.run("am", "force-stop", config.packageName);
         Thread.sleep(300);
-        input.run("monkey", "-p", config.packageName, "-c", "android.intent.category.LAUNCHER", "1");
+        String observed = input.launchApp(config.packageName, false);
+        recovery.launched();
         attempts.remove(key);
         if ("ad".equals(kind)) resetAdRecoveryState();
-        emit("relaunch_completed", activity, kind, "recover",
+        boolean reached = config.packageName.equals(activityPackage(observed));
+        emit(reached ? "relaunch_completed" : "relaunch_foreground_pending", observed, kind, "recover",
                 ",\"reason\":\"" + reason + "\",\"targetPackage\":\"" + config.packageName +
                 "\",\"durationMillis\":" + (System.currentTimeMillis() - requestedAt));
         emit("special_action", activity, kind, "recover",
@@ -357,7 +558,7 @@ final class SpecialHandler {
     }
 
     String act(List<NodeExplorer.Node> nodes, String[] targets, String kind, String policy, String activity, String page) throws Exception {
-        NodeExplorer.Node target = find(nodes, targets);
+        NodeExplorer.Node target = "permission".equals(kind) ? findPermissionAllow(nodes) : find(nodes, targets);
         if (target == null) {
             if ("permission".equals(kind)) {
                 String key = "permission-wait|" + activity;
@@ -367,6 +568,13 @@ final class SpecialHandler {
                     emit("special_wait", activity, kind, policy, ",\"reason\":\"controls_loading\",\"attempt\":" + (count + 1) + ",\"limit\":10");
                     return "skip";
                 }
+                if (count == 10) {
+                    attempts.put(key, count + 1);
+                    input.key("KEYCODE_BACK");
+                    emit("special_action", activity, kind, policy, ",\"gesture\":\"back\",\"reason\":\"controls_unavailable\"");
+                    return "skip";
+                }
+                return "stop:permission_controls_unavailable";
             }
             if ("review".equals(kind)) {
                 input.key("KEYCODE_BACK");
@@ -384,10 +592,10 @@ final class SpecialHandler {
     }
 
     String actAt(NodeExplorer.Node target, int x, int y, String kind, String policy, String activity, String page) throws Exception {
-        return actAt(target, x, y, kind, policy, activity, page, null);
+        return actAt(target, x, y, kind, policy, activity, page, null, null, null);
     }
 
-    String actAt(NodeExplorer.Node target, int x, int y, String kind, String policy, String activity, String page, String scopedKey) throws Exception {
+    String actAt(NodeExplorer.Node target, int x, int y, String kind, String policy, String activity, String page, String scopedKey, String adSource, AdScenePolicy.Scene adScene) throws Exception {
         String key = scopedKey != null ? scopedKey : ("ad".equals(kind) ? "ad|" + adEncounter + "|" + activity : kind + "|" + NodeExplorer.SceneSnapshot.digest(page));
         int count = attempts.containsKey(key) ? attempts.get(key) : 0;
         long now = System.currentTimeMillis();
@@ -404,10 +612,20 @@ final class SpecialHandler {
             emit("special_attempt_limit", activity, kind, policy, ",\"recovery\":\"relaunch\"");
             return relaunchTarget(activity, kind, key, "action_attempts_exhausted");
         }
+        input.confirmTouch(activity, observedHierarchy, target, x, y, x, y);
         attempts.put(key, count + 1);
         attemptAt.put(key, now);
         input.tap(x, y);
-        emit("special_action", activity, kind, policy, ",\"node\":\"" + Guard.escape(target.key()) + "\"");
+        String sourceField = "";
+        if (adScene != null) {
+            String controlKey = adFeedback.controlKey(activity, adScene.type, target);
+            String keyField = ",\"candidateKey\":\"" + NodeExplorer.SceneSnapshot.digest(controlKey) + "\"";
+            adFeedback.dispatched(controlKey, activity, input.lastPointField() + keyField, input.inputSequence, CoordinateActionEvidence.elapsedRealtimeMillis());
+            sourceField = ",\"adCandidateSource\":\"" + adSource + "\",\"adMatchField\":\"" +
+                    AdScenePolicy.matchField(target, adScene.phase, adSource) + "\"" + keyField;
+        }
+        emit("special_action", activity, kind, policy, input.lastPointField() + sourceField + ",\"gesture\":\"tap\",\"node\":\""
+                + Guard.escape(target.key()) + "\",\"x\":" + x + ",\"y\":" + y);
         return "skip";
     }
 
@@ -422,25 +640,85 @@ final class SpecialHandler {
         String key = "onboarding|" + NodeExplorer.SceneSnapshot.digest(page);
         int count = attempts.containsKey(key) ? attempts.get(key) : 0;
         if (count >= 3) return relaunchTarget(activity, "onboarding", key, "advance_attempts_exhausted");
-        attempts.put(key, count + 1);
         int y = largest.top + (largest.bottom - largest.top) / 2;
         int startX = largest.left + (largest.right - largest.left) * 4 / 5;
         int endX = largest.left + (largest.right - largest.left) / 5;
+        input.confirmTouch(activity, observedHierarchy, largest, startX, y, endX, y);
+        attempts.put(key, count + 1);
         input.swipe(startX, y, endX, y);
         emit("special_action", activity, "onboarding", "advance", ",\"gesture\":\"swipe_left\"");
         return "skip";
+    }
+
+    static final class ConsentControls {
+        boolean hasDecision;
+        NodeExplorer.Node accept;
+    }
+
+    static ConsentControls consentControls(String xml, String foreground, List<String> blocked) {
+        // A label may be a child of an otherwise unlabeled clickable view. Bind it
+        // to its actual accessibility ancestor, never to an overlapping sibling.
+        List<NodeExplorer.Node> ancestors = new ArrayList<>();
+        Map<NodeExplorer.Node, Boolean> choices = new LinkedHashMap<>();
+        Matcher tags = NodeExplorer.NODE_TAG.matcher(InteractiveWindows.forInput(xml));
+        int hiddenDepth = -1;
+        while (tags.find()) {
+            String tag = tags.group();
+            if (tag.startsWith("</")) {
+                if (!ancestors.isEmpty()) ancestors.remove(ancestors.size() - 1);
+                if (hiddenDepth == ancestors.size()) hiddenDepth = -1;
+                continue;
+            }
+            NodeExplorer.Node node = NodeExplorer.Node.parse(tag);
+            boolean nested = !tag.endsWith("/>");
+            NodeExplorer.Node owner = ancestors.isEmpty() ? null : ancestors.get(ancestors.size() - 1);
+            boolean hidden = hiddenDepth >= 0 || node != null && ("false".equals(node.value("visible-to-user"))
+                    || !node.value("package").isEmpty() && !foreground.equals(node.value("package")));
+            if (hidden && nested && hiddenDepth < 0) hiddenDepth = ancestors.size();
+            if (hidden) owner = null;
+            else if (node != null && node.validArea()) {
+                if ("true".equals(node.value("clickable"))) owner = "android.webkit.WebView".equals(node.value("class")) ? null : node;
+                if (owner != null) {
+                    String text = SafetyActionPolicy.normalizeLabel(node.value("text").replace("&apos;", "'"));
+                    String desc = SafetyActionPolicy.normalizeLabel(node.value("content-desc").replace("&apos;", "'"));
+                    if (CONSENT_DECLINE.contains(text) || CONSENT_DECLINE.contains(desc)) choices.put(owner, false);
+                    else if (CONSENT_ACCEPT.contains(text.isEmpty() ? desc : text)) choices.putIfAbsent(owner, true);
+                    else if (CONSENT_ACCEPT.contains(desc)) choices.put(owner, false);
+                }
+            }
+            if (nested) ancestors.add(owner);
+        }
+        ConsentControls result = new ConsentControls();
+        result.hasDecision = !choices.isEmpty();
+        for (Map.Entry<NodeExplorer.Node,Boolean> choice : choices.entrySet()) {
+            if (choice.getValue() && choice.getKey().eligible(blocked)) { result.accept = choice.getKey(); break; }
+        }
+        return result;
+    }
+
+    static NodeExplorer.Node findPermissionAllow(List<NodeExplorer.Node> nodes) {
+        NodeExplorer.Node byLabel = null;
+        for (NodeExplorer.Node node : nodes) {
+            if (!node.validArea() || !"true".equals(node.value("clickable")) || !node.eligible(Collections.<String>emptyList())) continue;
+            String id = SafetyActionPolicy.resourceEntry(node.value("resource-id"));
+            if (id.startsWith("permission_deny") || id.startsWith("permission_dont_allow")) continue;
+            if (contains(PERMISSION_ALLOW_IDS, id)) return node;
+            String text = node.value("text").trim().toLowerCase(Locale.ROOT);
+            String description = node.value("content-desc").trim().toLowerCase(Locale.ROOT);
+            String label = text.isEmpty() ? description : text;
+            if (byLabel == null && contains(PERMISSION_TARGETS, label)) byLabel = node;
+        }
+        return byLabel;
     }
 
     static NodeExplorer.Node find(List<NodeExplorer.Node> nodes, String[] targets) {
         for (NodeExplorer.Node node : nodes) {
             if ("android.webkit.WebView".equals(node.value("class"))) continue;
             if (!node.validArea() || !"true".equals(node.value("clickable")) || !node.eligible(Collections.<String>emptyList())) continue;
-            String label = (node.value("text") + " " + node.value("content-desc") + " " + node.value("resource-id")).trim().toLowerCase(Locale.ROOT);
-            if (matchesLabel(label, targets)) return node;
+            if (AdScenePolicy.matchesNodeMarkers(node, node.controlEvidence(), targets)) return node;
         }
         for (NodeExplorer.Node labelNode : nodes) {
-            String label = (labelNode.value("text") + " " + labelNode.value("content-desc") + " " + labelNode.value("resource-id")).trim().toLowerCase(Locale.ROOT);
-            if (!matchesLabel(label, targets)) continue;
+            if (!AdScenePolicy.matchesNodeMarkers(labelNode, labelNode.controlEvidence(), targets)) continue;
             NodeExplorer.Node best = null;
             long bestArea = Long.MAX_VALUE;
             int x = labelNode.centerX(), y = labelNode.centerY();
@@ -457,11 +735,11 @@ final class SpecialHandler {
     }
 
     static boolean matchesLabel(String label, String[] targets) {
-        for (String target : targets) if (label.equals(target) || (target.length() > 2 && label.contains(target))) return true;
-        return false;
+        return AdScenePolicy.matchesValueMarkers(label, targets);
     }
 
     static boolean containsAny(String value, String[] candidates) { for (String candidate : candidates) if (value.contains(candidate)) return true; return false; }
+    static boolean isSystemSettings(String pkg) { return contains(SYSTEM_SETTINGS_PACKAGES, pkg); }
     static boolean contains(String[] values, String candidate) { for (String value : values) if (value.equals(candidate)) return true; return false; }
     static String activityPackage(String activity) { int slash = activity == null ? -1 : activity.indexOf('/'); return slash < 0 ? "" : activity.substring(0, slash); }
     void emit(String state, String activity, String kind, String policy, String extra) { System.out.println("{\"state\":\""+state+"\",\"requestId\":\""+Guard.escape(config.requestId)+"\",\"package\":\""+config.packageName+"\",\"activity\":\""+Guard.escape(activity == null ? "" : activity)+"\",\"specialKind\":\""+kind+"\",\"policy\":\""+policy+"\""+extra+",\"time\":"+System.currentTimeMillis()+"}"); }

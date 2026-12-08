@@ -21,7 +21,7 @@ func TestGameScenarioAcceptsWallClockEvidenceAndPaymentAudit(t *testing.T) {
 	scenario := Scenario{
 		SchemaVersion: SchemaVersion, Name: "game", WallClockSeconds: 1200,
 		Evidence:    EvidencePlan{Screenshots: []string{"before", "middle", "after"}, TrackExternalEscapes: true, TrackPerformance: true},
-		SafetyAudit: SafetyAuditPlan{RequirePaymentProtection: true, MaximumDangerousActions: 0},
+		SafetyAudit: &SafetyAuditPlan{RequirePaymentProtection: true, MaximumDangerousActions: 0},
 		Config:      exploration.Config{Package: "com.example.game", Execute: true},
 	}
 	if err := scenario.Validate(); err != nil {

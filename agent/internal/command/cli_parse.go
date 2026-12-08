@@ -3,6 +3,7 @@ package command
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -291,6 +292,8 @@ func splitGlobalFlags(args []string) (bool, []string, error) {
 	return jsonOutput, rest, nil
 }
 
+var traversalValueFlags = []string{"engine", "throttle", "render", "min-battery", "activity-mode", "activities", "control-blacklist", "target-cases", "picker-fixture-sha256"}
+
 func parseFlags(args []string) (map[string]string, []string, error) {
 	flags := map[string]string{}
 	positionals := make([]string, 0)
@@ -306,22 +309,26 @@ func parseFlags(args []string) (map[string]string, []string, error) {
 		}
 		name := strings.TrimPrefix(arg, "--")
 		switch name {
-		case "execute", "low-battery":
+		case "execute", "low-battery", "require-full-duration":
 			flags[name] = "true"
-		case "package", "duration", "name", "task", "engine", "throttle", "render", "min-battery", "activity-mode", "activities", "control-blacklist", "target-cases":
-			if index+1 >= len(args) || strings.HasPrefix(args[index+1], "--") {
-				return nil, nil, fmt.Errorf("--%s requires a value", name)
-			}
-			index++
-			flags[name] = args[index]
+			continue
+		case "package", "duration", "name", "task":
 		default:
-			return nil, nil, fmt.Errorf("unknown flag %q", arg)
+			if !slices.Contains(traversalValueFlags, name) {
+				return nil, nil, fmt.Errorf("unknown flag %q", arg)
+			}
 		}
+		if index+1 >= len(args) || strings.HasPrefix(args[index+1], "--") {
+			return nil, nil, fmt.Errorf("--%s requires a value", name)
+		}
+		index++
+		flags[name] = args[index]
 	}
 	return flags, positionals, nil
 }
 
 func applyTaskFlags(invocation *Invocation, flags map[string]string, packageRequired, allowExecute bool) error {
+	startingTraversal := (invocation.Kind == Monkey && invocation.MonkeyAction == "start") || (invocation.Kind == Explore && invocation.Action == "start")
 	for name, value := range flags {
 		switch name {
 		case "package":
@@ -353,16 +360,13 @@ func applyTaskFlags(invocation *Invocation, flags map[string]string, packageRequ
 				return fmt.Errorf("unknown flag \"--execute\"")
 			}
 			invocation.Execute = true
-		case "engine", "throttle", "render", "min-battery", "activity-mode", "activities", "control-blacklist", "target-cases", "low-battery":
-			starting := (invocation.Kind == Monkey && invocation.MonkeyAction == "start") || (invocation.Kind == Explore && invocation.Action == "start")
-			if !starting {
+		default:
+			if !startingTraversal || !(name == "low-battery" || name == "require-full-duration" || slices.Contains(traversalValueFlags, name)) {
 				return fmt.Errorf("unknown flag \"--%s\"", name)
 			}
-		default:
-			return fmt.Errorf("unknown flag \"--%s\"", name)
 		}
 	}
-	if (invocation.Kind == Monkey && invocation.MonkeyAction == "start") || (invocation.Kind == Explore && invocation.Action == "start") {
+	if startingTraversal {
 		if err := applyTraversalFlags(invocation, flags); err != nil {
 			return err
 		}
@@ -372,7 +376,7 @@ func applyTaskFlags(invocation *Invocation, flags map[string]string, packageRequ
 			return err
 		}
 	}
-	if ((invocation.Kind == Monkey && invocation.MonkeyAction == "start") || (invocation.Kind == Explore && invocation.Action == "start")) && invocation.DurationSeconds < 60 {
+	if startingTraversal && invocation.DurationSeconds < 60 {
 		invocation.DurationSeconds = 60
 	}
 	return nil
@@ -393,6 +397,13 @@ func takeEngine(flags map[string]string) (string, error) {
 }
 
 func applyTraversalFlags(invocation *Invocation, flags map[string]string) error {
+	invocation.RequireFullDuration = flags["require-full-duration"] == "true"
+	if value, ok := flags["picker-fixture-sha256"]; ok {
+		if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(value) {
+			return fmt.Errorf("--picker-fixture-sha256 requires a lowercase SHA-256 digest")
+		}
+		invocation.PickerFixtureSHA256 = value
+	}
 	invocation.ThrottleMillis = 500
 	invocation.RenderFallbackMode = "bounded"
 	invocation.LowBatteryExit = true

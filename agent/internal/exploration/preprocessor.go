@@ -6,7 +6,11 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
+	"time"
+	"unicode"
 )
 
 const (
@@ -94,6 +98,9 @@ func (p *SpecialHandling) normalize() error {
 	return nil
 }
 
+// Share this comparison loop across the mobile scene policies.
+//
+//go:noinline
 func oneOf(value string, values ...string) bool {
 	for _, candidate := range values {
 		if value == candidate {
@@ -109,6 +116,8 @@ type SpecialEvent struct {
 	Outcome          string  `json:"outcome"`
 	Fingerprint      string  `json:"fingerprint,omitempty"`
 	Foreground       string  `json:"foreground,omitempty"`
+	OnboardingRule   string  `json:"onboardingRule,omitempty"`
+	EvidenceStepID   string  `json:"evidenceStepId,omitempty"`
 	AdType           string  `json:"adType,omitempty"`
 	AdPhase          string  `json:"adPhase,omitempty"`
 	WaitLimitSeconds int     `json:"waitLimitSeconds,omitempty"`
@@ -119,163 +128,214 @@ type SpecialEvent struct {
 }
 
 type specialNode struct {
-	Text        string        `xml:"text,attr"`
-	Description string        `xml:"content-desc,attr"`
-	ResourceID  string        `xml:"resource-id,attr"`
-	Class       string        `xml:"class,attr"`
-	Package     string        `xml:"package,attr"`
-	Bounds      string        `xml:"bounds,attr"`
-	Clickable   string        `xml:"clickable,attr"`
-	Enabled     string        `xml:"enabled,attr"`
-	Visible     string        `xml:"visible-to-user,attr"`
-	Password    string        `xml:"password,attr"`
-	Children    []specialNode `xml:"node"`
+	WindowType    string        `xml:"window-type,attr"`
+	WindowLayer   *int          `xml:"window-layer,attr"`
+	WindowActive  string        `xml:"window-active,attr"`
+	WindowFocused string        `xml:"window-focused,attr"`
+	VisibleBounds string        `xml:"visible-bounds,attr"`
+	Text          string        `xml:"text,attr"`
+	Description   string        `xml:"content-desc,attr"`
+	ResourceID    string        `xml:"resource-id,attr"`
+	Class         string        `xml:"class,attr"`
+	Package       string        `xml:"package,attr"`
+	Bounds        string        `xml:"bounds,attr"`
+	Clickable     string        `xml:"clickable,attr"`
+	Checkable     string        `xml:"checkable,attr"`
+	Scrollable    string        `xml:"scrollable,attr"`
+	ActionIDs     string        `xml:"action-ids,attr"`
+	Enabled       string        `xml:"enabled,attr"`
+	Visible       string        `xml:"visible-to-user,attr"`
+	Password      string        `xml:"password,attr"`
+	Children      []specialNode `xml:"node"`
+	scrollParent  *specialNode
 }
 
 type specialDocument struct {
 	Nodes []specialNode `xml:"node"`
 }
 
-var permissionControllerPackages = map[string]struct{}{
-	"com.android.permissioncontroller":         {},
-	"com.google.android.permissioncontroller":  {},
-	"com.android.packageinstaller":             {},
-	"com.google.android.packageinstaller":      {},
-	"com.miui.packageinstaller":                {},
-	"com.miui.securitycenter":                  {},
-	"com.samsung.android.permissioncontroller": {},
-}
-var reviewControllerPackages = map[string]struct{}{
-	"com.android.vending": {},
-}
-var systemPickerPackages = map[string]struct{}{
-	"com.android.documentsui":            {},
-	"com.google.android.documentsui":     {},
-	"com.google.android.photopicker":     {},
-	"com.android.providers.media.module": {},
-}
-var systemSettingsPackages = map[string]struct{}{
-	"com.android.settings":         {},
-	"com.google.android.settings":  {},
-	"com.samsung.android.settings": {},
+var currencyPrice = regexp.MustCompile(`\p{Sc}\s*[0-9]|[0-9][0-9.,]*\s*\p{Sc}`)
+
+// hasPossibleCurrency quickly skips RE2 \p{Sc} scanning on ASCII text with no '$'.
+func hasPossibleCurrency(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '$' || s[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
-var consentMarkers = []string{
-	"terms of service", "terms and conditions", "privacy policy", "user agreement", "agree to the terms",
-	"用户协议", "服务条款", "使用条款", "隐私政策", "隐私条款", "同意条款",
-}
-var consentIntentMarkers = []string{
-	"by tapping", "by clicking", "agree to", "i agree", "accept the terms", "accept terms",
-	"我已阅读并同意", "同意并继续", "点击继续即表示", "点击即表示同意",
-}
-var paywallMarkers = []string{
-	"subscription", "subscribe", "free trial", "start trial", "restore purchase", "premium", "pro plan",
-	"订阅", "免费试用", "开始试用", "恢复购买", "高级版", "会员",
-}
-var paywallContextDeniedText = []string{
-	"continue", "next", "unlock", "upgrade", "get premium", "free trial", "start trial", "restore",
-	"继续", "下一步", "解锁", "升级", "试用", "恢复",
-}
-var reviewMarkers = []string{"rate this app", "reviews are only visible", "first star", "评价此应用", "评分", "撰写评价"}
-var purchaseMarkers = []string{"subscribe", "confirm purchase", "payment method", "订阅", "确认购买", "付款方式"}
-var purchaseFailureMarkers = []string{
-	"充值失败", "支付失败", "购买失败", "付款失败",
-	"payment failed", "purchase failed", "billing failed",
-}
-var targetPurchaseConfirmationMarkers = []string{"pay now", "order info", "one-time purchase", "confirm payment", "place order", "立即支付", "订单信息", "确认支付", "提交订单"}
-var billingErrorMarkers = []string{"not configured for google play billing", "未配置为通过 google play 结算"}
-var billingErrorTargets = []string{"ok", "got it", "知道了", "确定"}
-var resolverMarkers = []string{"open with", "complete action using", "just once", "打开方式", "仅此一次", "始终使用选择的应用程序"}
-var loadFailureMarkers = []string{
-	"error code", "server error", "failed to load", "unable to load", "something went wrong",
-	"错误码", "服务器异常", "服务器错误", "加载失败", "网络异常", "网络错误", "请求失败",
-	"รหัสข้อผิดพลาด", "เซิร์ฟเวอร์พบข้อผิดพลาด",
-	"오류 코드", "서버 오류", "불러오지 못했습니다",
-}
-var loadRetryTargets = []string{
-	"try again", "retry", "tap to retry", "reload",
-	"重试", "重新加载", "点击重试", "再试一次",
-	"ลองอีกครั้ง", "다시 시도", "재시도",
+func hasCurrencyPrice(s string) bool {
+	return hasPossibleCurrency(s) && currencyPrice.MatchString(s)
 }
 
-var consentAcceptTargets = []string{"agree", "accept", "continue", "i agree", "同意", "接受", "继续"}
-var consentDeclineTargets = []string{"decline", "disagree", "exit", "不同意", "拒绝", "退出"}
-var permissionAllowTargets = []string{"allow", "while using the app", "only this time", "允许", "使用应用时", "仅此一次"}
-var permissionDenyTargets = []string{"don’t allow", "don't allow", "deny", "not now", "拒绝", "不允许", "暂不"}
-var dismissTargets = []string{"close", "dismiss", "not now", "no thanks", "maybe later", "later", "skip", "cancel", "x", "关闭", "稍后", "以后再说", "不了", "跳过", "取消", "暂不"}
-var dismissResourceFragments = []string{"close", "dismiss", "cancel", "skip", "not_now", "later"}
+func isPaywallPage(activity, pageText string) bool {
+	lex := activeLexicon()
+	return strings.Contains(activitySimpleName(activity), "paywall") || lex.paywallMatcher.contains(pageText) ||
+		(hasCurrencyPrice(pageText) && lex.billingPeriodMatcher.contains(pageText))
+}
+
+func isSkippableAuthWall(nodes []specialNode, foreground, activity, pageText string) bool {
+	lex := activeLexicon()
+	if !lex.authWallMatcher.contains(pageText) {
+		return false
+	}
+	if !hasSpecialTarget(nodes, foreground, lex.authSkipTargets, lex.dismissResourceFragments) {
+		return false
+	}
+	act := activitySimpleName(activity)
+	authActivity := strings.Contains(act, "login") || strings.Contains(act, "signin") ||
+		strings.Contains(act, "auth") || strings.Contains(act, "register") || strings.Contains(act, "welcome")
+	if authActivity {
+		return true
+	}
+	// On non-explicitly-named Activities, require additional auth context
+	// (password/input/OAuth cues) and a focused surface (<= 12 clickable nodes)
+	// so ordinary main screens that merely show a "Sign in" button are untouched.
+	if !lex.authContextMatcher.contains(pageText) {
+		return false
+	}
+	clickable := 0
+	hasEdit := false
+	for _, n := range nodes {
+		if n.Package != foreground || n.Visible == "false" {
+			continue
+		}
+		if n.Clickable == "true" || declaresAction(n.ActionIDs, "16") {
+			clickable++
+		}
+		if n.Password == "true" || strings.Contains(strings.ToLower(n.Class), "edittext") {
+			hasEdit = true
+		}
+	}
+	return clickable <= 12 && (hasEdit || clickable <= 8)
+}
 
 func inspectSpecial(hierarchy, targetPackage, foreground string, policy SpecialHandling) (SpecialEvent, bool, error) {
 	return inspectSpecialActivity(hierarchy, targetPackage, foreground, "", policy)
 }
 
 func inspectSpecialActivity(hierarchy, targetPackage, foreground, activity string, policy SpecialHandling) (SpecialEvent, bool, error) {
+	return inspectSpecialWithWizard(hierarchy, targetPackage, foreground, activity, policy, &wizardObservation{}, nil)
+}
+
+// The same observation informs special dispatch and ordinary graph scheduling.
+// A numeric picker can continue an established wizard, but cannot establish one.
+type wizardObservation struct {
+	prior         bool
+	numericPicker bool
+	forward       Action
+	rule          string
+}
+
+func inspectSpecialWithWizard(hierarchy, targetPackage, foreground, activity string, policy SpecialHandling, wizard *wizardObservation, rejected []rejectedAdCandidate) (SpecialEvent, bool, error) {
 	if policy.Mode == specialModeDisabled {
 		return SpecialEvent{}, false, nil
 	}
-	var document specialDocument
-	if err := xml.Unmarshal([]byte(hierarchy), &document); err != nil {
+	nodes, err := visibleSpecialNodes(hierarchy)
+	if err != nil {
 		return SpecialEvent{}, false, fmt.Errorf("parse special-scene hierarchy: %w", err)
-	}
-	nodes := make([]specialNode, 0, 64)
-	for i := range document.Nodes {
-		flattenSpecialNodes(&document.Nodes[i], &nodes)
 	}
 	pageText := specialPageText(nodes, foreground)
 	kind, selectedPolicy := "", ""
 	var targets, resourceFragments []string
-	if isPermissionController(foreground) {
+	var action Action
+	var ok bool
+	lex := activeLexicon()
+	if foreground != targetPackage && isPermissionController(foreground) && isPermissionSurface(activity, foreground, nodes) {
 		kind, selectedPolicy = "permission", policy.PermissionPolicy
-		if selectedPolicy == policyAllow {
-			targets = permissionAllowTargets
-		} else if selectedPolicy == policyDeny {
-			targets = permissionDenyTargets
-		}
+		action, ok = permissionDecision(nodes, foreground, selectedPolicy)
 	} else if foreground != targetPackage && isSystemPicker(foreground) {
 		kind, selectedPolicy = "system_picker", policyDismiss
 	} else if foreground != targetPackage && isSystemSettings(foreground) {
 		kind, selectedPolicy = "system_settings", policyDismiss
-	} else if foreground != targetPackage && foreground == "android" && containsAny(pageText, resolverMarkers) {
+	} else if foreground != targetPackage && foreground == "android" && lex.resolverMatcher.contains(pageText) {
 		kind, selectedPolicy = "system_resolver", policyDismiss
-	} else if isReviewController(foreground) && containsAny(pageText, reviewMarkers) {
-		kind, selectedPolicy, targets, resourceFragments = "review", policy.ReviewPolicy, dismissTargets, dismissResourceFragments
-	} else if isReviewController(foreground) && containsAny(pageText, billingErrorMarkers) {
-		kind, selectedPolicy, targets = "billing_error", policyDismiss, billingErrorTargets
-	} else if isReviewController(foreground) && containsAny(pageText, purchaseMarkers) {
+	} else if isReviewController(foreground) && lex.reviewMatcher.contains(pageText) {
+		kind, selectedPolicy, targets, resourceFragments = "review", policy.ReviewPolicy, lex.dismissTargets, lex.dismissResourceFragments
+	} else if isReviewController(foreground) && lex.billingErrorMatcher.contains(pageText) {
+		kind, selectedPolicy, targets = "billing_error", policyDismiss, lex.billingErrorTargets
+	} else if isReviewController(foreground) && lex.purchaseMatcher.contains(pageText) {
 		kind, selectedPolicy = "purchase_confirmation", policyDismiss
-	} else if foreground == targetPackage && containsAny(pageText, targetPurchaseConfirmationMarkers) {
-		kind, selectedPolicy, targets, resourceFragments = "purchase_confirmation", policyDismiss, dismissTargets, dismissResourceFragments
-	} else if foreground == targetPackage && isConsentPage(pageText) && hasConsentDecision(nodes, foreground) {
-		kind, selectedPolicy = "consent", policy.ConsentPolicy
-		if selectedPolicy == policyAccept {
-			targets = consentAcceptTargets
-		} else if selectedPolicy == policyDecline {
-			targets = consentDeclineTargets
-		}
-	} else if foreground == targetPackage && !isLanguageSettingsActivity(activity) && !pageHasLanguageOptions(nodes, foreground) && containsAllGroups(pageText, []string{"skip", "跳过"}, []string{"continue", "继续"}) {
-		kind, selectedPolicy, targets = "onboarding", policy.OnboardingPolicy, []string{"continue", "next", "继续", "下一步"}
+	} else if foreground != targetPackage {
+		return SpecialEvent{}, false, nil
+	} else if lex.targetPurchaseConfirmationMatcher.contains(pageText) {
+		kind, selectedPolicy, targets, resourceFragments = "purchase_confirmation", policyDismiss, lex.dismissTargets, lex.dismissResourceFragments
+	} else if event, found := inspectConsent(nodes, targetPackage, foreground, pageText, policy.ConsentPolicy); found {
+		return event, true, nil
 	} else if isKnownAdActivity(activity) {
-		kind, selectedPolicy, targets, resourceFragments = "ad", policy.AdPolicy, dismissTargets, dismissResourceFragments
-	} else if action, loadOK := loadFailureAction(nodes, foreground); foreground == targetPackage && loadOK {
-		action.SpecialKind, action.Policy, action.Recovery = "load_failure", policyDismiss, true
-		event := SpecialEvent{Kind: "load_failure", Policy: policyDismiss, Outcome: "action", Foreground: foreground, Reason: "visible page reported a load failure and exposed a retry control", Action: &action}
+		kind, selectedPolicy, targets, resourceFragments = "ad", policy.AdPolicy, lex.dismissTargets, lex.dismissResourceFragments
+	} else if retry, loadOK := loadFailureAction(nodes, foreground); foreground == targetPackage && loadOK {
+		retry.SpecialKind, retry.Policy, retry.Recovery = "load_failure", policyDismiss, true
+		// BACK is the fallback when the current page has no observed safe route.
+		fallback := Action{ID: "load-failure-back", Type: "back", Description: "leave load failure page", SpecialKind: "load_failure", Policy: policyDismiss, Recovery: true}
+		event := SpecialEvent{Kind: "load_failure", Policy: policyDismiss, Outcome: "action", Foreground: foreground, Reason: "visible page reported a load failure and exposed a retry control", Action: &retry, FallbackAction: &fallback}
 		event.Fingerprint = specialFingerprint(event.Kind, foreground, specialPageText(onScreenSpecialNodes(nodes, foreground), foreground))
 		return event, true, nil
-	} else if foreground == targetPackage && containsAny(pageText, purchaseFailureMarkers) && hasSpecialTarget(nodes, foreground, dismissTargets, dismissResourceFragments) {
-		kind, selectedPolicy, targets, resourceFragments = "purchase_failure", policyDismiss, dismissTargets, dismissResourceFragments
-	} else if foreground == targetPackage && containsAny(pageText, paywallMarkers) {
-		kind, selectedPolicy, targets, resourceFragments = "paywall", policy.PaywallPolicy, dismissTargets, dismissResourceFragments
-	} else if foreground == targetPackage && containsAny(pageText, adMarkers) && hasSpecialTarget(nodes, foreground, explicitInAppAdDismissText, explicitInAppAdDismissResources) {
-		kind, selectedPolicy, targets, resourceFragments = "ad", policy.AdPolicy, explicitInAppAdDismissText, explicitInAppAdDismissResources
+	} else if foreground == targetPackage && lex.purchaseFailureMatcher.contains(pageText) && hasSpecialTarget(nodes, foreground, lex.dismissTargets, lex.dismissResourceFragments) {
+		kind, selectedPolicy, targets, resourceFragments = "purchase_failure", policyDismiss, lex.dismissTargets, lex.dismissResourceFragments
+	} else if foreground == targetPackage && lex.updateDialogMatcher.contains(pageText) && hasSpecialTarget(nodes, foreground, lex.updateDismissTargets, lex.dismissResourceFragments) {
+		kind, selectedPolicy, targets, resourceFragments = "update_dialog", policyDismiss, lex.updateDismissTargets, lex.dismissResourceFragments
+	} else if candidate, found := inAppAdDismiss(nodes, foreground, pageText, adCandidateFilter{}); foreground == targetPackage && found {
+		kind, selectedPolicy, action, ok = "ad", policy.AdPolicy, candidate, true
+	} else if foreground == targetPackage && isPaywallPage(activity, pageText) {
+		kind, selectedPolicy, targets, resourceFragments = "paywall", policy.PaywallPolicy, lex.dismissTargets, lex.dismissResourceFragments
+	} else if foreground == targetPackage && isOnboardingPage(nodes, foreground, activity, wizard) {
+		kind, selectedPolicy = "onboarding", policy.OnboardingPolicy
+		if wizard.forward.ID != "" {
+			action, ok = wizard.forward, true
+		}
+	} else if foreground == targetPackage && isSkippableAuthWall(nodes, foreground, activity, pageText) {
+		kind, selectedPolicy, targets, resourceFragments = "auth_wall", policyDismiss, lex.authSkipTargets, lex.dismissResourceFragments
+	} else if foreground == targetPackage && lex.premiumFeatureMatcher.contains(pageText) {
+		kind, selectedPolicy, targets, resourceFragments = "paywall", policy.PaywallPolicy, lex.dismissTargets, lex.dismissResourceFragments
 	} else {
 		return SpecialEvent{}, false, nil
 	}
-	event := SpecialEvent{Kind: kind, Policy: selectedPolicy, Foreground: foreground}
+	event := SpecialEvent{Kind: kind, Policy: selectedPolicy, Foreground: foreground, OnboardingRule: wizard.rule}
 	if kind == "ad" {
 		scene := classifyAdScene(activity, pageText)
+		filter := adCandidateFilter{rejected, activity, scene, time.Now()}
+		source := "in_app_explicit"
+		if ok {
+			// Keep an embedded ad recognized even when its only exit handed off externally.
+			if len(rejected) > 0 {
+				action, ok = inAppAdDismiss(nodes, foreground, pageText, filter)
+			}
+		} else {
+			action, ok = findExplicitAdDismissAction(nodes, foreground, scene.Phase, filter)
+			source = "explicit_dismiss"
+			// When the exit dialog's controls are exhausted, Back is safer than
+			// tapping the underlying creative while the dialog is still active.
+			confirmDialog := !ok && scene.Phase == adPhaseConfirm && len(adConfirmationChoices(nodes, foreground)) > 0
+			if !ok && !confirmDialog {
+				action, ok = findSpecialNodeAction(nodes, foreground, func(node specialNode) bool {
+					return !adLaunchNode(node) && (matchesSpecialTarget(normalizeSpecial(firstNonEmpty(node.Text, node.Description)), targets) || containsAny(resourceEntry(node.ResourceID), resourceFragments)) && filter.allows(node)
+				})
+				source = "generic_dismiss"
+			}
+			if !ok && !confirmDialog {
+				action, ok = findAdCornerAction(nodes, foreground, filter)
+				source = "corner_control"
+			}
+		}
+		if ok {
+			action.AdCandidateSource = source
+		}
+		// Only report a ready exit when this observation provides an actual
+		// target. Ordinary resource names can contain the dismiss label "x".
+		if ok && scene.Phase == adPhaseWaiting {
+			scene.Phase = adPhaseClose
+		}
 		event.AdType, event.AdPhase = scene.Type, scene.Phase
 	}
 	event.Fingerprint = specialFingerprint(kind, foreground, pageText)
+	if kind == "onboarding" && wizard.rule == "disabled_forward_and_back" && selectedPolicy == policyAdvance {
+		event.Outcome = "explore"
+		event.Reason = "a wizard step needs a selection before its forward control is enabled"
+		return event, true, nil
+	}
 	if selectedPolicy == policyExplore {
 		event.Outcome = "explore"
 		event.Reason = "paywall is retained for safe graph exploration"
@@ -303,30 +363,17 @@ func inspectSpecialActivity(hierarchy, targetPackage, foreground, activity strin
 		event.Action = &action
 		return event, true, nil
 	}
-	action, ok := findSpecialAction(nodes, foreground, targets, resourceFragments)
-	if kind == "ad" && isKnownAdActivity(activity) {
-		if candidate, candidateOK := findExplicitAdDismissAction(nodes, foreground, event.AdPhase); candidateOK {
-			action, ok = candidate, true
-		}
-		if candidate, candidateOK := findAdCornerAction(nodes, foreground); candidateOK && !ok {
-			action, ok = candidate, true
-		}
-		if !ok {
-			fallback := specialBackAction("ad", foreground, pageText)
-			event.FallbackAction = &fallback
-			if corner, cornerOK := adPostWaitCornerAction(nodes, foreground); cornerOK {
-				corner.SpecialKind, corner.Policy, corner.Recovery = "ad", selectedPolicy, true
-				event.Outcome, event.Action = "action", &corner
-				event.Reason = "known full-screen ad has no dismiss node; tapping the top-end close position"
-				return event, true, nil
-			}
-			event.Outcome, event.Action = "action", &fallback
-			event.Reason = "known full-screen ad has no dismiss node"
-			return event, true, nil
-		}
+	if kind == "ad" && !ok {
+		fallback := specialBackAction("ad", foreground, pageText)
+		event.Outcome, event.Action = "action", &fallback
+		event.Reason = "known full-screen ad has no dismiss node"
+		return event, true, nil
+	}
+	if !ok {
+		action, ok = findSpecialAction(nodes, foreground, targets, resourceFragments)
 	}
 	if kind == "onboarding" {
-		if fallback, fallbackOK := onboardingSwipe(nodes, foreground); fallbackOK {
+		if fallback, fallbackOK := onboardingSwipe(nodes, foreground, ok); fallbackOK {
 			fallback.SpecialKind = kind
 			fallback.Policy = selectedPolicy
 			fallback.Recovery = true
@@ -366,22 +413,83 @@ func inspectSpecialActivity(hierarchy, targetPackage, foreground, activity strin
 }
 
 func isPermissionController(packageName string) bool {
-	_, ok := permissionControllerPackages[packageName]
+	_, ok := activeLexicon().permissionControllerPackages[packageName]
 	return ok
 }
 
+var permissionRequestActivities = []string{
+	"grantpermissionsactivity", "requestpermissionsactivity", "permissionrequestactivity",
+	"permissiondialogactivity", "requestpermissionactivity", "grantpermissionactivity",
+}
+
+func isPermissionSurface(activity, foreground string, nodes []specialNode) bool {
+	if oneOf(activitySimpleName(activity), permissionRequestActivities...) {
+		return true
+	}
+	hasAllow, hasCompanion := false, false
+	for _, node := range nodes {
+		if node.Package != foreground || node.Visible == "false" {
+			continue
+		}
+		id := resourceEntry(node.ResourceID)
+		hasAllow = hasAllow || strings.HasPrefix(id, "permission_allow")
+		hasCompanion = hasCompanion || strings.HasPrefix(id, "permission_deny") || id == "permission_message"
+	}
+	if hasAllow && hasCompanion {
+		return true
+	}
+	// Dedicated controllers can expose a single decision button. Shared
+	// installers and security centers also host unrelated management pages, so
+	// they require both an allow and a deny decision button to be present.
+	dedicatedController := strings.HasSuffix(foreground, ".permissioncontroller") ||
+		strings.HasSuffix(foreground, ".permissionmanager") ||
+		strings.HasSuffix(foreground, ".securitypermission")
+	lex := activeLexicon()
+	hasAllowBtn, hasDenyBtn := false, false
+	for _, node := range nodes {
+		if node.Package == foreground && node.Class == "android.widget.Button" && node.Clickable == "true" && node.Visible != "false" && node.Enabled != "false" {
+			label := normalizeSpecial(firstNonEmpty(node.Text, node.Description))
+			id := resourceEntry(node.ResourceID)
+			if strings.HasPrefix(id, "permission_allow") || oneOf(label, lex.permissionAllowTargets...) {
+				hasAllowBtn = true
+			}
+			if strings.HasPrefix(id, "permission_deny") || oneOf(label, lex.permissionDenyTargets...) {
+				hasDenyBtn = true
+			}
+		}
+	}
+	if dedicatedController {
+		return hasAllowBtn || hasDenyBtn
+	}
+	return hasAllowBtn && hasDenyBtn
+}
+
+func permissionDecision(nodes []specialNode, foreground, policy string) (Action, bool) {
+	lex := activeLexicon()
+	labels, prefix := lex.permissionAllowTargets, "permission_allow"
+	if policy == policyDeny {
+		labels, prefix = lex.permissionDenyTargets, "permission_deny"
+	} else if policy != policyAllow {
+		return Action{}, false
+	}
+	return findMatchingSpecialAction(nodes, foreground, func(label, resource string) bool {
+		id := resourceEntry(resource)
+		return strings.HasPrefix(id, prefix) && strings.HasSuffix(id, "_button") || oneOf(label, labels...)
+	})
+}
+
 func isReviewController(packageName string) bool {
-	_, ok := reviewControllerPackages[packageName]
+	_, ok := activeLexicon().reviewControllerPackages[packageName]
 	return ok
 }
 
 func isSystemPicker(packageName string) bool {
-	_, ok := systemPickerPackages[packageName]
+	_, ok := activeLexicon().systemPickerPackages[packageName]
 	return ok
 }
 
 func isSystemSettings(packageName string) bool {
-	_, ok := systemSettingsPackages[packageName]
+	_, ok := activeLexicon().systemSettingsPackages[packageName]
 	return ok
 }
 
@@ -389,16 +497,74 @@ func isTransientController(packageName string) bool {
 	return isPermissionController(packageName) || isReviewController(packageName) || isSystemPicker(packageName) || isSystemSettings(packageName)
 }
 
-func isConsentPage(pageText string) bool {
-	return containsAny(pageText, consentMarkers) && containsAny(pageText, consentIntentMarkers)
-}
-
-func hasConsentDecision(nodes []specialNode, foreground string) bool {
-	if _, ok := findSpecialAction(nodes, foreground, consentAcceptTargets, nil); ok {
+// isSystemOverlay identifies Android-owned transient surfaces that can remain
+// above the target after a gesture. It deliberately uses platform package and
+// activity conventions rather than any target-application identifiers.
+func isSystemOverlay(foreground, activity string) bool {
+	packageName := strings.ToLower(strings.TrimSpace(foreground))
+	if packageName == "" {
+		return false
+	}
+	if packageName == "com.android.systemui" || strings.HasPrefix(packageName, "com.android.systemui:") ||
+		strings.HasSuffix(packageName, ".systemui") || strings.HasSuffix(packageName, ".systemuiplugin") {
 		return true
 	}
-	_, ok := findSpecialAction(nodes, foreground, consentDeclineTargets, nil)
-	return ok
+	lex := activeLexicon()
+	if oneOf(packageName, lex.overlayNames...) {
+		return true
+	}
+	name := strings.ToLower(activitySimpleName(activity))
+	return oneOf(name, lex.overlayNames...) || oneOf(name, lex.overlayActivityNames...)
+}
+
+func isSystemRecoverySurface(foreground, activity string) bool {
+	return isTransientController(strings.ToLower(strings.TrimSpace(foreground))) || isSystemOverlay(foreground, activity)
+}
+
+func isConsentPage(pageText string) bool {
+	lex := activeLexicon()
+	return lex.consentMatcher.contains(pageText) && lex.consentIntentMatcher.contains(pageText)
+}
+
+func consentLabelPolicy(label string) string {
+	if label == "" {
+		return ""
+	}
+	lex := activeLexicon()
+	label = normalizeSpecial(label)
+	if _, ok := lex.consentAcceptSet[label]; ok {
+		return policyAccept
+	}
+	if _, ok := lex.consentDeclineSet[label]; ok {
+		return policyDecline
+	}
+	return ""
+}
+
+func inspectConsent(nodes []specialNode, target, foreground, pageText, policy string) (SpecialEvent, bool) {
+	if foreground != target || !isConsentPage(pageText) {
+		return SpecialEvent{}, false
+	}
+	seen := false
+	action, ok := findSpecialNodeAction(nodes, foreground, func(node specialNode) bool {
+		decision, description := consentLabelPolicy(node.Text), consentLabelPolicy(node.Description)
+		seen = seen || decision != "" || description != ""
+		if strings.TrimSpace(node.Text) == "" {
+			decision = description
+		}
+		return decision != "" && decision == policy && (description == "" || decision == description)
+	})
+	if !seen {
+		return SpecialEvent{}, false
+	}
+	event := SpecialEvent{Kind: "consent", Policy: policy, Foreground: foreground, Fingerprint: specialFingerprint("consent", foreground, pageText)}
+	if ok {
+		action.SpecialKind, action.Policy, action.Recovery = event.Kind, policy, true
+		event.Outcome, event.Action = "action", &action
+	} else {
+		event.Outcome, event.Reason = "policy_required", "no unambiguous consent control matches the selected policy"
+	}
+	return event, true
 }
 
 func hasSpecialTarget(nodes []specialNode, foreground string, targets, resourceFragments []string) bool {
@@ -406,18 +572,59 @@ func hasSpecialTarget(nodes []specialNode, foreground string, targets, resourceF
 	return ok
 }
 
-func flattenSpecialNodes(node *specialNode, result *[]specialNode) string {
+func visibleSpecialNodes(hierarchy string) ([]specialNode, error) {
+	var document specialDocument
+	if err := xml.Unmarshal([]byte(hierarchy), &document); err != nil {
+		return nil, err
+	}
+	nodes := make([]specialNode, 0, 64)
+	for _, root := range document.inputRoots() {
+		flattenSpecialNodes(&root, nil, &nodes)
+	}
+	return nodes, nil
+}
+
+func (document specialDocument) inputRoots() []specialNode {
+	if len(document.Nodes) < 2 {
+		return document.Nodes
+	}
+	windows := make([]inputWindow, len(document.Nodes))
+	for i, root := range document.Nodes {
+		windows[i] = inputWindow{root.Package, root.WindowActive, root.WindowFocused, firstNonEmpty(root.VisibleBounds, root.Bounds), root.WindowType, root.WindowLayer}
+	}
+	roots := make([]specialNode, 0, len(windows))
+	for i := range document.Nodes {
+		if !windows[i].coveredBy(windows) {
+			roots = append(roots, document.Nodes[i])
+		}
+	}
+	return roots
+}
+
+func flattenSpecialNodes(node, scrollParent *specialNode, result *[]specialNode) string {
+	childScrollParent := scrollParent
+	if node.Visible != "false" && node.Enabled != "false" && (node.Scrollable == "true" || node.ActionIDs != "") {
+		horizontal, forward, backward := scrollDirections(node.Class, node.ActionIDs)
+		if forward || backward || (node.Scrollable == "true" && !horizontal) {
+			childScrollParent = node
+		}
+	}
 	labels := make([]string, 0, len(node.Children)+2)
-	if value := firstNonEmpty(node.Text, node.Description); value != "" {
+	if value := firstNonEmpty(node.Text, node.Description); value != "" && node.Visible != "false" {
 		labels = append(labels, value)
 	}
 	for i := range node.Children {
-		if label := flattenSpecialNodes(&node.Children[i], result); label != "" {
+		if label := flattenSpecialNodes(&node.Children[i], childScrollParent, result); label != "" {
 			labels = append(labels, label)
 		}
 	}
 	label := strings.Join(labels, " ")
+	if node.Visible == "false" {
+		return label
+	}
 	flattened := *node
+	flattened.scrollParent = scrollParent
+	flattened.Bounds = firstNonEmpty(node.VisibleBounds, node.Bounds)
 	if flattened.Text == "" && flattened.Description == "" {
 		flattened.Description = label
 	}
@@ -431,12 +638,24 @@ func specialPageText(nodes []specialNode, foreground string) string {
 		if node.Package != "" && foreground != "" && node.Package != foreground {
 			continue
 		}
-		parts = append(parts, node.Text, node.Description, node.ResourceID)
+		parts = append(parts, node.Text, node.Description, resourceEntry(node.ResourceID))
 	}
 	return normalizeSpecial(strings.Join(parts, " "))
 }
 
 func findSpecialAction(nodes []specialNode, foreground string, targets, resourceFragments []string) (Action, bool) {
+	return findMatchingSpecialAction(nodes, foreground, func(label, resource string) bool {
+		return matchesSpecialTarget(label, targets) || containsAny(resource, resourceFragments)
+	})
+}
+
+func findMatchingSpecialAction(nodes []specialNode, foreground string, matches func(label, resource string) bool) (Action, bool) {
+	return findSpecialNodeAction(nodes, foreground, func(node specialNode) bool {
+		return matches(normalizeSpecial(firstNonEmpty(node.Text, node.Description)), resourceEntry(node.ResourceID))
+	})
+}
+
+func findSpecialNodeAction(nodes []specialNode, foreground string, matches func(specialNode) bool) (Action, bool) {
 	for _, node := range nodes {
 		if node.Package != "" && foreground != "" && node.Package != foreground {
 			continue
@@ -452,8 +671,7 @@ func findSpecialAction(nodes []specialNode, foreground string, targets, resource
 			continue
 		}
 		label := normalizeSpecial(firstNonEmpty(node.Text, node.Description))
-		resource := normalizeSpecial(node.ResourceID)
-		if !matchesSpecialTarget(label, targets) && !containsAny(resource, resourceFragments) {
+		if !matches(node) {
 			continue
 		}
 		x, y := bounds.Center()
@@ -465,7 +683,14 @@ func findSpecialAction(nodes []specialNode, foreground string, targets, resource
 }
 
 func matchesSpecialTarget(label string, targets []string) bool {
+	if label == "" || len(targets) == 0 {
+		return false
+	}
+	asciiValue := isASCIIOnly(label)
 	for _, target := range targets {
+		if asciiValue && !isASCIIOnly(target) {
+			continue
+		}
 		target = normalizeSpecial(target)
 		if label == target || (len(target) > 2 && strings.Contains(label, target)) {
 			return true
@@ -474,8 +699,24 @@ func matchesSpecialTarget(label string, targets []string) bool {
 	return false
 }
 
+func containsFragment(value string, fragments ...string) bool {
+	for _, fragment := range fragments {
+		if strings.Contains(value, fragment) {
+			return true
+		}
+	}
+	return false
+}
+
 func containsAny(value string, candidates []string) bool {
+	if value == "" || len(candidates) == 0 {
+		return false
+	}
+	asciiValue := isASCIIOnly(value)
 	for _, candidate := range candidates {
+		if asciiValue && !isASCIIOnly(candidate) {
+			continue
+		}
 		if candidate = normalizeSpecial(candidate); candidate != "" && strings.Contains(value, candidate) {
 			return true
 		}
@@ -490,6 +731,129 @@ func containsAllGroups(value string, groups ...[]string) bool {
 		}
 	}
 	return true
+}
+
+func isWizardActivity(activity string) bool {
+	return containsAny(activitySimpleName(activity), []string{"onboarding", "welcomeflow", "setupwizard", "introflow"})
+}
+
+func isOnboardingPage(nodes []specialNode, foreground, activity string, wizard *wizardObservation) bool {
+	if isLanguageSettingsActivity(activity) || pageHasLanguageOptions(nodes, foreground) {
+		return false
+	}
+	// A document may mention every navigation word in its body or resource IDs.
+	// Only a distinct visible label can provide navigation evidence.
+	lex := activeLexicon()
+	var skip, forwardLabel, disabledForward, welcome bool
+	for _, n := range nodes {
+		if (n.Package != "" && n.Package != foreground) || n.Password == "true" {
+			continue
+		}
+		label := normalizeSpecial(firstNonEmpty(n.Text, n.Description))
+		if n.Enabled == "false" {
+			disabledForward = disabledForward || slices.Contains(lex.onboardingForwardMarkers, label)
+			continue
+		}
+		skip = skip || slices.Contains(lex.onboardingSkipMarkers, label)
+		forwardLabel = forwardLabel || slices.Contains(lex.onboardingForwardMarkers, label)
+		welcome = welcome || label == "welcome" || label == "bienvenue" || label == "欢迎" ||
+			(len(strings.Fields(label)) <= 8 && (strings.HasPrefix(label, "welcome ") || strings.HasPrefix(label, "bienvenue ")))
+	}
+	wizardActivity := isWizardActivity(activity)
+	if !forwardLabel && disabledForward && (wizard.prior || wizardActivity) {
+		if _, back := findMatchingSpecialAction(nodes, foreground, func(label, resource string) bool {
+			return isOnboardingBack(Action{Type: "tap", Text: label, ResourceID: resource})
+		}); back {
+			wizard.rule = "disabled_forward_and_back"
+			return true
+		}
+	}
+	if !forwardLabel {
+		return false
+	}
+	forward, actionable := findMatchingSpecialAction(nodes, foreground, func(label, _ string) bool {
+		return slices.Contains(lex.onboardingForwardMarkers, label)
+	})
+	wizard.forward = forward
+	wizard.numericPicker = hasNumericScrollPicker(nodes, foreground)
+	switch {
+	case skip && (actionable || welcome):
+		wizard.rule = "skip_and_forward"
+	case welcome && actionable:
+		wizard.rule = "welcome_and_forward"
+	case actionable && slices.Contains([]string{"get started", "开始使用", "马上开始", "立即开始", "commencer"}, normalizeSpecial(firstNonEmpty(forward.Text, forward.Description))):
+		wizard.rule = "start_control"
+	case actionable && !wizard.numericPicker && wizardActivity:
+		if _, back := findMatchingSpecialAction(nodes, foreground, func(label, resource string) bool {
+			return isOnboardingBack(Action{Type: "tap", Text: label, ResourceID: resource})
+		}); back {
+			wizard.rule = "wizard_back_and_forward"
+		}
+	case wizard.numericPicker && wizard.prior && actionable:
+		_, back := findMatchingSpecialAction(nodes, foreground, func(label, resource string) bool {
+			return isOnboardingBack(Action{Type: "tap", Text: label, ResourceID: resource})
+		})
+		if back {
+			wizard.rule = "guided_numeric_picker"
+		}
+	case !wizard.numericPicker && actionable && onboardingChoiceCount(nodes, foreground) >= 2:
+		wizard.rule = "forward_and_choices"
+	}
+	return wizard.rule != ""
+}
+
+func numericPickerValue(label string) bool {
+	return label != "" && strings.IndexFunc(label, func(r rune) bool { return !unicode.IsDigit(r) }) < 0
+}
+
+func hasNumericScrollPicker(nodes []specialNode, foreground string) bool {
+	firstRow := make(map[*specialNode]string)
+	for _, node := range nodes {
+		parent := node.scrollParent
+		if parent == nil || (parent.Package != "" && parent.Package != foreground) || (node.Package != "" && node.Package != foreground) ||
+			(node.Clickable != "true" && !declaresAction(node.ActionIDs, "16")) || node.Enabled == "false" || node.Password == "true" {
+			continue
+		}
+		label := strings.TrimSpace(firstNonEmpty(node.Text, node.Description))
+		if !numericPickerValue(label) {
+			continue
+		}
+		if _, ok := parseBounds(node.Bounds); !ok {
+			continue
+		}
+		if first, ok := firstRow[parent]; ok && first != label {
+			return true
+		}
+		firstRow[parent] = label
+	}
+	return false
+}
+
+func onboardingChoiceCount(nodes []specialNode, foreground string) int {
+	count := 0
+	seen := map[string]bool{}
+	for _, node := range nodes {
+		if node.Package != "" && foreground != "" && node.Package != foreground {
+			continue
+		}
+		if node.Checkable != "true" || node.Clickable != "true" || node.Enabled == "false" || node.Visible == "false" || node.Password == "true" {
+			continue
+		}
+		label := normalizeSpecial(firstNonEmpty(node.Text, node.Description))
+		if label == "" || isOnboardingAdvanceLabel(label) || isOnboardingBack(Action{Type: "tap", Text: label}) || label == "cancel" || label == "annuler" || label == "取消" {
+			continue
+		}
+		if _, ok := parseBounds(node.Bounds); !ok {
+			continue
+		}
+		identity := strings.Join([]string{node.ResourceID, node.Class, node.Bounds, label}, "|")
+		if seen[identity] {
+			continue
+		}
+		seen[identity] = true
+		count++
+	}
+	return count
 }
 
 func pageHasLanguageOptions(nodes []specialNode, foreground string) bool {
@@ -509,12 +873,20 @@ func pageHasLanguageOptions(nodes []specialNode, foreground string) bool {
 	return options >= 2
 }
 
-func onboardingSwipe(nodes []specialNode, foreground string) (Action, bool) {
+func onboardingSwipe(nodes []specialNode, foreground string, hasForwardControl bool) (Action, bool) {
 	var selected Bounds
 	bestArea := 0
 	for _, node := range nodes {
 		if node.Package != "" && foreground != "" && node.Package != foreground {
 			continue
+		}
+		// A failed forward button does not establish that this page is swipeable.
+		// Only offer it an alternate gesture on a horizontal scrolling surface.
+		if hasForwardControl {
+			horizontal, _, _ := scrollDirections(node.Class, node.ActionIDs)
+			if !horizontal || node.Enabled == "false" || (declaresAction(node.ActionIDs, "16908345") && !declaresAction(node.ActionIDs, "16908347")) {
+				continue
+			}
 		}
 		bounds, ok := parseBounds(node.Bounds)
 		if !ok {
@@ -535,7 +907,43 @@ func onboardingSwipe(nodes []specialNode, foreground string) (Action, bool) {
 	return Action{ID: hex.EncodeToString(sum[:8]), Type: "swipe", Direction: "left", X: startX, Y: y, EndX: endX, EndY: y, Bounds: selected, Description: "onboarding swipe left"}, true
 }
 
+func isAlreadyNormalizedSpecial(value string) bool {
+	n := len(value)
+	if n == 0 {
+		return true
+	}
+	if value[0] == ' ' || value[n-1] == ' ' {
+		return false
+	}
+	prevSpace := false
+	for i := 0; i < n; i++ {
+		c := value[i]
+		if c >= 0x80 {
+			// Fall back to full normalization for non-ASCII uppercase or curly apostrophes.
+			return false
+		}
+		if c >= 'A' && c <= 'Z' {
+			return false
+		}
+		if c == ' ' {
+			if prevSpace {
+				return false
+			}
+			prevSpace = true
+			continue
+		}
+		if c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
+			return false
+		}
+		prevSpace = false
+	}
+	return true
+}
+
 func normalizeSpecial(value string) string {
+	if isAlreadyNormalizedSpecial(value) {
+		return value
+	}
 	value = strings.ToLower(strings.Join(strings.Fields(value), " "))
 	return strings.ReplaceAll(value, "’", "'")
 }
