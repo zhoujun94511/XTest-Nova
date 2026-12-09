@@ -301,25 +301,47 @@ func TestWidgetHardCooldownSuppressesRepeatedIneffectiveChrome(t *testing.T) {
 	}
 }
 
-func TestPureBlackboxBypassesPageIsStuckAndContinues(t *testing.T) {
+func TestPureBlackboxLeavesAStuckScene(t *testing.T) {
 	m := New(nil, nil, nil)
 	m.blackbox = &blackboxGridExplorer{}
 	activity := "com.example/.GameActivity"
 	analysis := Analysis{Package: "com.example", Activity: activity, screenWidth: 1080, screenHeight: 2400}
 	node := &graphNode{activity: activity, semantic: semanticStateKey(analysis, activity), analysis: analysis, tried: map[string]bool{}, actionAttempts: map[string]int{}}
 	loop := &runLoop{stuckReady: true, stuckSemantic: node.semantic, stuckActivity: activity, noProgress: 3}
-	cfg := Config{Package: "com.example", RenderFallbackMode: "bounded", Seed: 1}
+	cfg := Config{Package: "com.example", RenderFallbackMode: "bounded", Seed: 1, DurationSeconds: 3600}
 
 	choice := m.chooseActionLocked(cfg, node, analysis, activity, loop)
-	if choice.signal != loopNext || choice.action.Policy != "blackbox_grid_fallback" {
-		t.Fatalf("expected blackbox_grid_fallback to bypass pageIsStuck, got %+v", choice)
+	if choice.signal != loopNext || choice.action.Type != "back" {
+		t.Fatalf("expected a stuck canvas scene to leave, got %+v", choice)
 	}
-	if loop.stuckReady {
-		t.Fatal("expected stuck window to reset on pure blackbox dispatch")
+	if !loop.stuckReady {
+		t.Fatal("leaving a stuck scene must keep the stuck window")
 	}
 }
 
-func TestLowNodeOpaqueCanvasBypassesPageIsStuckAndContinues(t *testing.T) {
+func TestOpaqueCanvasSamplesUntilTheSceneStopsChanging(t *testing.T) {
+	m := New(nil, nil, nil)
+	m.blackbox = &blackboxGridExplorer{}
+	activity := "com.example/.PlayerActivity"
+	analysis := Analysis{Package: "com.example", Activity: activity, screenWidth: 1080, screenHeight: 2400}
+	node := &graphNode{activity: activity, semantic: semanticStateKey(analysis, activity), analysis: analysis, tried: map[string]bool{}, actionAttempts: map[string]int{}}
+	loop := &runLoop{}
+	cfg := Config{Package: "com.example", RenderFallbackMode: "bounded", Seed: 1, DurationSeconds: 3600}
+
+	for attempt := 0; attempt < stuckNoProgressLimit; attempt++ {
+		choice := m.chooseActionLocked(cfg, node, analysis, activity, loop)
+		if choice.signal != loopNext || (choice.action.Policy != "blackbox_grid_fallback" && choice.action.Policy != "blackbox_hotspot_fallback") {
+			t.Fatalf("attempt %d expected a canvas fallback before the scene is stuck, got %+v", attempt, choice)
+		}
+		noteSemanticProgress(loop, node.semantic, activity, false)
+	}
+	choice := m.chooseActionLocked(cfg, node, analysis, activity, loop)
+	if choice.signal != loopNext || choice.action.Type != "back" {
+		t.Fatalf("expected the unchanged scene to leave after %d fallbacks, got %+v", stuckNoProgressLimit, choice)
+	}
+}
+
+func TestLowNodeOpaqueCanvasSamplesBeforeTheSceneIsStuck(t *testing.T) {
 	m := New(nil, nil, nil)
 	m.blackbox = &blackboxGridExplorer{}
 	activity := "com.example/.UnityGameActivity"
@@ -334,7 +356,7 @@ func TestLowNodeOpaqueCanvasBypassesPageIsStuckAndContinues(t *testing.T) {
 		screenHeight:    2400,
 	}
 	node := &graphNode{activity: activity, semantic: semanticStateKey(analysis, activity), analysis: analysis, tried: map[string]bool{"wrap1": true}, actionAttempts: map[string]int{"wrap1": 2}}
-	loop := &runLoop{stuckReady: true, stuckSemantic: node.semantic, stuckActivity: activity, noProgress: 3}
+	loop := &runLoop{}
 	cfg := Config{Package: "com.example", RenderFallbackMode: "bounded", Seed: 1}
 
 	choice := m.chooseActionLocked(cfg, node, analysis, activity, loop)

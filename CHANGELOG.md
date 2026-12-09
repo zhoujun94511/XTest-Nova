@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.1 — 2026-12-09
+
+- A swipe that stays on the same semantic scene, reveals no new controls, and leaves the scroll value unchanged no longer counts as progress when only the pixels change. Two such actions use the existing back and cold-start leave path. An ordinary tap that changes the picture still counts, and a swipe that reveals controls or changes the scroll value still counts.
+- An opaque canvas stops sampling the same fallbacks once that semantic scene is stuck, and a fallback sample no longer clears the stuck window. The session leaves through the normal back and cold-start path.
+
 ## 0.31.0 — 2026-12-08
 
 - On-device vision checks corner icons before PP-OCRv3 and leaves the models unloaded when a corner icon already answers the locate request.

@@ -630,10 +630,10 @@ func (m *Manager) chooseActionLocked(config Config, node *graphNode, analysis An
 	if loop.recoverySource.Reason == "frontier_exhausted" {
 		loop.recoverySource.BlockedSince = loop.exhaustedSince
 	}
-	// Opaque/game screen (Unity/Cocos/Canvas/WebGL with 0 controls, or 1-2
-	// wrapper nodes on a tiny target tree <= 12 nodes): run safe interior
-	// grid/swipe/hotspot exploration BEFORE pageIsStuck / exhaustion-recovery
-	// termination so opaque games stay active across the session duration.
+	// Opaque canvas (0 controls, a render surface, or 1-2 wrappers on a tiny
+	// tree): sample the interior until this semantic scene stops changing.
+	// A stuck scene leaves through the normal back and cold-start path
+	// instead of filling the rest of the duration with the same fallbacks.
 	opaqueCanvas := len(analysis.Actions) == 0 ||
 		analysis.hasRenderSurface ||
 		(len(analysis.Actions) <= 2 && analysis.TargetNodeCount > 0 && analysis.TargetNodeCount <= 12)
@@ -641,7 +641,7 @@ func (m *Manager) chooseActionLocked(config Config, node *graphNode, analysis An
 	if config.DurationSeconds > 60 {
 		blackboxLimit = max(blackboxLimit, config.DurationSeconds*2)
 	}
-	if !onboardingPage && opaqueCanvas && !analysis.unsafeForBlindGestures && len(config.BlockedRegions) == 0 &&
+	if !onboardingPage && !pageIsStuck(loop, activity, node.semantic) && opaqueCanvas && !analysis.unsafeForBlindGestures && len(config.BlockedRegions) == 0 &&
 		config.RenderFallbackMode != "off" && m.blackbox != nil && analysis.screenWidth > 0 && analysis.screenHeight > 0 &&
 		(config.RenderFallbackMode == "continuous" || m.blackbox.stepCounts[activity] < blackboxLimit) {
 		if m.durationElapsedLocked(config) {
@@ -651,7 +651,6 @@ func (m *Manager) chooseActionLocked(config Config, node *graphNode, analysis An
 		if fallback, ok := m.blackbox.nextAction(activity, analysis.screenWidth, analysis.screenHeight, config.Seed, nil); ok {
 			loop.exhaustedSemantic = ""
 			loop.exhaustedCaptures = 0
-			loop.resetStuckWindow()
 			return chosenAction{action: fallback, signal: loopNext}
 		}
 	}

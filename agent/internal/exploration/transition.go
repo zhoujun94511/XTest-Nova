@@ -381,12 +381,9 @@ func (m *Manager) recordPageLocked(config Config, analysis *Analysis, activity s
 			loop.visualTried = nil
 		}
 		if !loop.pendingNoteBlocked {
-			progress := fromSemantic != currentSemantic || visualProgressed
+			progress := sceneProgressed(fromSemantic, currentSemantic, visualProgressed, pendingStep.Action, pendingStep.ScrollEvidence)
 			if visualProgressed && fromSemantic == currentSemantic {
 				m.state.VisualEffectiveActions++
-			}
-			if e := pendingStep.ScrollEvidence; e != nil {
-				progress = progress || (e.NewlyVisibleCandidates != nil && *e.NewlyVisibleCandidates > 0) || (e.ValueChanged != nil && *e.ValueChanged)
 			}
 			noteSemanticProgress(loop, currentSemantic, activity, progress)
 			if sourceNode != nil {

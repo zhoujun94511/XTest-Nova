@@ -50,6 +50,40 @@ func TestStuckStateLeavesByBackThenColdStart(t *testing.T) {
 	}
 }
 
+func TestUnrevealingSwipeDoesNotTreatPixelsAsProgress(t *testing.T) {
+	none := 0
+	revealed := 1
+	changed := true
+	swipe := Action{Type: "swipe"}
+	if sceneProgressed("same", "same", true, swipe, &ScrollEvidence{NewlyVisibleCandidates: &none}) {
+		t.Fatal("pixels on an unrevealing swipe counted as a new scene")
+	}
+	if !sceneProgressed("same", "same", true, swipe, &ScrollEvidence{NewlyVisibleCandidates: &revealed}) {
+		t.Fatal("a swipe that revealed controls was ignored")
+	}
+	if !sceneProgressed("same", "same", false, swipe, &ScrollEvidence{ValueChanged: &changed}) {
+		t.Fatal("a swipe that changed the scrolled value was ignored")
+	}
+	if !sceneProgressed("same", "next", true, swipe, &ScrollEvidence{NewlyVisibleCandidates: &none}) {
+		t.Fatal("a semantic change was discarded")
+	}
+	if !sceneProgressed("same", "same", true, Action{Type: "tap"}, nil) {
+		t.Fatal("a visual transition from an ordinary tap was ignored")
+	}
+	if sceneProgressed("same", "same", true, Action{Type: "tap", Policy: "blackbox_grid_fallback"}, nil) {
+		t.Fatal("a blackbox fallback pixel change counted as a new scene")
+	}
+
+	const activity = "com.example/.MainActivity"
+	loop := &runLoop{}
+	quiet := &ScrollEvidence{NewlyVisibleCandidates: &none}
+	noteSemanticProgress(loop, "same", activity, sceneProgressed("same", "same", true, swipe, quiet))
+	noteSemanticProgress(loop, "same", activity, sceneProgressed("same", "same", true, swipe, quiet))
+	if !pageIsStuck(loop, activity, "same") {
+		t.Fatal("two unrevealing swipes left the scene in place")
+	}
+}
+
 func TestStuckNeedsConsecutiveActionsInOneVisit(t *testing.T) {
 	const activity = "com.example/.MainActivity"
 	m := New(nil, nil, nil)

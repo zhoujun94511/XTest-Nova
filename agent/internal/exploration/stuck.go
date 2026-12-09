@@ -31,6 +31,28 @@ func (loop *runLoop) observeStuckPage(activity, semantic string) {
 	}
 }
 
+func fallbackKeepsScene(action Action) bool {
+	switch action.Policy {
+	case "blackbox_grid_fallback", "blackbox_hotspot_fallback", "visual_locator_fallback":
+		return true
+	default:
+		return false
+	}
+}
+
+// sceneProgressed reports whether the action left the semantic scene or exposed
+// new controls. Pixel changes on an unrevealing swipe stay on the same scene.
+func sceneProgressed(fromSemantic, currentSemantic string, visualProgressed bool, action Action, scroll *ScrollEvidence) bool {
+	if fromSemantic != currentSemantic {
+		return true
+	}
+	if scroll != nil {
+		return (scroll.NewlyVisibleCandidates != nil && *scroll.NewlyVisibleCandidates > 0) ||
+			(scroll.ValueChanged != nil && *scroll.ValueChanged)
+	}
+	return visualProgressed && !fallbackKeepsScene(action)
+}
+
 func noteSemanticProgress(loop *runLoop, semantic, activity string, progressed bool) {
 	if loop == nil {
 		return
